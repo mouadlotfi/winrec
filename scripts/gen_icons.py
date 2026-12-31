@@ -13,7 +13,6 @@ import xml.etree.ElementTree as ET
 ICONS = {
     "circle": "app.circle",
     "circle_play": "app.circle-play",
-    "circle_stop": "app.circle-stop",
     "pause": "app.pause",
     "play": "app.play",
     "stop": "app.stop",

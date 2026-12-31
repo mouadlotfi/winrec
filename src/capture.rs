@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
@@ -15,7 +16,7 @@ use windows_capture::settings::{
     MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
 
-use crate::log_line;
+use crate::log::log_line;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -39,6 +40,19 @@ impl Rect {
             && other.y >= self.y
             && other.right() <= self.right()
             && other.bottom() <= self.bottom()
+    }
+    pub fn contains_point(&self, x: i32, y: i32) -> bool {
+        self.w > 0 && self.h > 0 && x >= self.x && y >= self.y && x < self.right() && y < self.bottom()
+    }
+    pub fn is_valid(&self) -> bool {
+        self.w >= 1 && self.h >= 1
+    }
+    pub fn intersection(a: Rect, b: Rect) -> Rect {
+        let l = a.x.max(b.x);
+        let t = a.y.max(b.y);
+        let r = a.right().min(b.right());
+        let bo = a.bottom().min(b.bottom());
+        Rect { x: l, y: t, w: (r - l).max(0), h: (bo - t).max(0) }
     }
 }
 
@@ -498,6 +512,31 @@ impl CaptureSource {
 // ---------------------------------------------------------------------------
 // Geometry helpers
 // ---------------------------------------------------------------------------
+
+pub fn monitor_rect_at_point(x: i32, y: i32) -> Rect {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            Rect { x: mi.rcMonitor.left, y: mi.rcMonitor.top, w: mi.rcMonitor.right - mi.rcMonitor.left, h: mi.rcMonitor.bottom - mi.rcMonitor.top }
+        } else {
+            Rect { x: 0, y: 0, w: 1, h: 1 }
+        }
+    }
+}
+
+pub fn monitor_scale_at(x: i32, y: i32) -> f32 {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut dx = 96u32;
+        let mut dy = 96u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+            dx as f32 / 96.0
+        } else {
+            1.0
+        }
+    }
+}
 
 pub fn virtual_screen_rect() -> Rect {
     unsafe {

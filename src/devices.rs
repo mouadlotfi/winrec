@@ -1,13 +1,13 @@
 // Audio endpoint enumeration for the setup bar (WASAPI / MMDevice API).
 
-use windows::core::{IUnknown, PWSTR};
+use windows::core::IUnknown;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc, PROPVARIANT};
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::*;
 
-use crate::log_line;
+use crate::log::log_line;
 
 #[derive(Clone, Debug, Default)]
 pub struct DeviceEntry {
@@ -98,6 +98,3 @@ unsafe fn collect(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> Vec<Devi
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
 }
-
-#[allow(dead_code)]
-fn _pwstr(_: PWSTR) {}

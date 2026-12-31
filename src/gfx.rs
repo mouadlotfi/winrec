@@ -14,7 +14,6 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::log_line;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Color {
@@ -44,8 +43,13 @@ impl Color {
             ((argb >> 24) & 0xff) as f32 / 255.0,
         )
     }
-    pub fn with_a(self, a: f32) -> Self {
-        Self { a, ..self }
+    pub fn mix(self, other: Color, t: f32) -> Self {
+        Self::rgba(
+            self.r + (other.r - self.r) * t,
+            self.g + (other.g - self.g) * t,
+            self.b + (other.b - self.b) * t,
+            self.a + (other.a - self.a) * t,
+        )
     }
     pub fn fade(self, opacity: f32) -> Self {
         Self { a: self.a * opacity, ..self }
@@ -75,9 +79,6 @@ impl UiRect {
     }
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && py >= self.y && px < self.right() && py < self.bottom()
-    }
-    pub fn inset(&self, dx: f32, dy: f32) -> Self {
-        Self::new(self.x + dx, self.y + dy, (self.w - dx * 2.0).max(0.0), (self.h - dy * 2.0).max(0.0))
     }
     fn d2d(&self) -> D2D_RECT_F {
         D2D_RECT_F { left: self.x, top: self.y, right: self.right(), bottom: self.bottom() }
@@ -131,14 +132,6 @@ pub enum Font {
 pub enum Align {
     Left,
     Center,
-    Right,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum VAlign {
-    Top,
-    Center,
-    Bottom,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,37 +140,21 @@ pub struct TextSpec {
     pub size: f32,
     pub weight: u32,
     pub align: Align,
-    pub valign: VAlign,
     pub wrap: bool,
 }
 
 impl TextSpec {
     pub fn ui(size: f32) -> Self {
-        Self { font: Font::Ui, size, weight: 400, align: Align::Left, valign: VAlign::Center, wrap: false }
+        Self { font: Font::Ui, size, weight: 400, align: Align::Left, wrap: false }
     }
     pub fn semi(size: f32) -> Self {
         Self { weight: 600, ..Self::ui(size) }
-    }
-    pub fn bold(size: f32) -> Self {
-        Self { weight: 700, ..Self::ui(size) }
     }
     pub fn mono(size: f32) -> Self {
         Self { font: Font::Mono, ..Self::ui(size) }
     }
     pub fn align(mut self, a: Align) -> Self {
         self.align = a;
-        self
-    }
-    pub fn valign(mut self, v: VAlign) -> Self {
-        self.valign = v;
-        self
-    }
-    pub fn wrap(mut self) -> Self {
-        self.wrap = true;
-        self
-    }
-    pub fn weight(mut self, w: u32) -> Self {
-        self.weight = w;
         self
     }
 }
@@ -187,8 +164,7 @@ struct FormatKey {
     font: Font,
     size_x100: u32,
     weight: u32,
-    align: u8,
-    valign: u8,
+    align: Align,
     wrap: bool,
 }
 
@@ -327,8 +303,7 @@ impl Gfx {
             font: spec.font,
             size_x100: (spec.size * 100.0).round() as u32,
             weight: spec.weight,
-            align: match spec.align { Align::Left => 0, Align::Center => 1, Align::Right => 2 },
-            valign: match spec.valign { VAlign::Top => 0, VAlign::Center => 1, VAlign::Bottom => 2 },
+            align: spec.align,
             wrap: spec.wrap,
         };
         if let Some(f) = self.formats.borrow().get(&key) {
@@ -350,13 +325,8 @@ impl Gfx {
             let _ = fmt.SetTextAlignment(match spec.align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             });
-            let _ = fmt.SetParagraphAlignment(match spec.valign {
-                VAlign::Top => DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-                VAlign::Center => DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                VAlign::Bottom => DWRITE_PARAGRAPH_ALIGNMENT_FAR,
-            });
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let _ = fmt.SetWordWrapping(if spec.wrap {
                 DWRITE_WORD_WRAPPING_WRAP
             } else {
@@ -561,46 +531,37 @@ impl<'a> Paint<'a> {
         }
     }
 
+    fn dashed_style(&self, dashes: &[f32], offset: f32) -> Option<ID2D1StrokeStyle> {
+        let sp = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_FLAT,
+            endCap: D2D1_CAP_STYLE_FLAT,
+            dashCap: D2D1_CAP_STYLE_FLAT,
+            lineJoin: D2D1_LINE_JOIN_MITER,
+            miterLimit: 10.0,
+            dashStyle: D2D1_DASH_STYLE_CUSTOM,
+            dashOffset: offset,
+        };
+        unsafe { self.gfx.d2d.CreateStrokeStyle(&sp, Some(dashes)).ok() }
+    }
+
     pub fn dashed_rect(&self, r: UiRect, c: Color, width: f32, dashes: &[f32], offset: f32) {
-        unsafe {
-            let sp = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_FLAT,
-                endCap: D2D1_CAP_STYLE_FLAT,
-                dashCap: D2D1_CAP_STYLE_FLAT,
-                lineJoin: D2D1_LINE_JOIN_MITER,
-                miterLimit: 10.0,
-                dashStyle: D2D1_DASH_STYLE_CUSTOM,
-                dashOffset: offset,
-            };
-            if let Ok(style) = self.gfx.d2d.CreateStrokeStyle(&sp, Some(dashes)) {
-                if let Some(b) = self.brush(c) {
-                    let _ = self.rt.DrawRectangle(&r.d2d(), &b, width, &style);
-                }
+        if let (Some(style), Some(b)) = (self.dashed_style(dashes, offset), self.brush(c)) {
+            unsafe {
+                let _ = self.rt.DrawRectangle(&r.d2d(), &b, width, &style);
             }
         }
     }
 
     pub fn dashed_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, c: Color, width: f32, dashes: &[f32], offset: f32) {
-        unsafe {
-            let sp = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_FLAT,
-                endCap: D2D1_CAP_STYLE_FLAT,
-                dashCap: D2D1_CAP_STYLE_FLAT,
-                lineJoin: D2D1_LINE_JOIN_MITER,
-                miterLimit: 10.0,
-                dashStyle: D2D1_DASH_STYLE_CUSTOM,
-                dashOffset: offset,
-            };
-            if let Ok(style) = self.gfx.d2d.CreateStrokeStyle(&sp, Some(dashes)) {
-                if let Some(b) = self.brush(c) {
-                    let _ = self.rt.DrawLine(
-                        Vector2 { X: x0, Y: y0 },
-                        Vector2 { X: x1, Y: y1 },
-                        &b,
-                        width,
-                        &style,
-                    );
-                }
+        if let (Some(style), Some(b)) = (self.dashed_style(dashes, offset), self.brush(c)) {
+            unsafe {
+                let _ = self.rt.DrawLine(
+                    Vector2 { X: x0, Y: y0 },
+                    Vector2 { X: x1, Y: y1 },
+                    &b,
+                    width,
+                    &style,
+                );
             }
         }
     }
@@ -868,10 +829,6 @@ pub fn draw_bitmap(
             s.as_ref().map(|r| r as *const D2D_RECT_F),
         );
     }
-}
-
-pub fn log_gfx_error(context: &str, e: impl std::fmt::Display) {
-    log_line(format!("ui: {context}: {e}"));
 }
 
 // ---------------------------------------------------------------------------

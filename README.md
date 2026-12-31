@@ -1,23 +1,16 @@
 # winrec (`rec.exe`)
 
-A lightweight ShareX-style screen recorder for Windows, written in Rust. No tray icon, no resident process: AutoHotkey runs `rec.exe` per action, the ShareX flows appear, the MP4 is saved, and the process exits.
+A screen recorder for Windows, written in Rust, with the flow and look of ShareX. Each command runs `rec.exe`, saves the MP4 and exits, so nothing sits in the tray.
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-One native executable (Win32, Direct2D/DirectWrite, Windows Graphics Capture, WASAPI, Media Foundation). No FFmpeg, Electron, .NET, or runtime installer.
+![winrec flow: pick a region, adjust settings, record](docs/demo.gif)
+
+One native executable built on Win32, Direct2D/DirectWrite, Windows Graphics Capture, WASAPI and Media Foundation. No FFmpeg, Electron, .NET, or runtime installer.
 
 ## Install
 
-Windows 10/11, no installer. Put `rec.exe` anywhere, e.g. `C:\Tools\rec\rec.exe`, and run it directly or from AutoHotkey v2:
-
-```ahk
-; Save as rec.ahk and run it. AHK only launches rec.exe; nothing stays resident.
-+F9::Run '"C:\Tools\rec\rec.exe" toggle'   ; picker -> setup bar -> recording -> stop/save
-+F10::Run '"C:\Tools\rec\rec.exe" full'     ; monitor under cursor -> setup bar -> recording
-+F11::Run '"C:\Tools\rec\rec.exe" stop'     ; setup bar: cancel; recording: stop + save
-+F12::Run '"C:\Tools\rec\rec.exe" pause'    ; pause/resume recording
-+F8::Run '"C:\Tools\rec\rec.exe" abort'     ; discard active recording
-```
+Windows 10/11. There is no installer. Drop `rec.exe` anywhere, for example `C:\Tools\rec\rec.exe`, and run it from a terminal or bind its commands to hotkeys.
 
 ## Usage
 
@@ -30,15 +23,27 @@ rec.exe record --region x,y,w,h [--fps 30] [--duration SECS]
                [--no-cursor] [--primary] [--log FILE]
 ```
 
-- **Region picker:** frozen desktop, window/control hover detection, drag or click to pick, magnifier; `Space` full desktop, `~` monitor, `Enter` confirm, `Esc`/right-click cancel.
-- **Setup bar:** system audio + microphone with per-source gain, camera overlay, cursor, mouse highlighter, start delay, fixed duration, FPS/bitrate, bar layout.
-- **Recording bar:** start/stop, pause/resume, restart, abort, optional countdown and labels; bar and border are hidden from the capture.
-- Headless `record` ignores UI; `--skip-setup` skips the pre-recording bar; `stop`/`toggle`/`pause`/`abort` talk to an active session over IPC.
-- Output defaults to `%USERPROFILE%\Videos\Recordings\rec-YYYYMMDD-HHMMSS.mp4`, log to `%TEMP%\winrec.log`.
+- Region picker. Freezes the desktop, highlights the window or control under the cursor, and shows a magnifier. Drag or click to pick. `Space` selects the full desktop, `~` the monitor under the cursor, `Enter` confirms, `Esc` or right-click cancels.
+- Setup bar. Controls system audio and microphone with per-source gain, camera overlay, cursor, mouse highlighter, start delay, fixed duration, FPS and bitrate, and bar layout.
+- Recording bar. Start, stop, pause, restart, abort, plus optional countdown and labels. Neither the bar nor the border appears in the MP4.
+- The headless `record` command ignores the UI. `--skip-setup` skips the setup bar before recording. `stop`, `toggle`, `pause` and `abort` talk to an active session over IPC.
+- Output defaults to `%USERPROFILE%\Videos\Recordings\rec-YYYYMMDD-HHMMSS.mp4` and the log to `%TEMP%\winrec.log`.
+
+### AutoHotkey (optional)
+
+If you want global hotkeys, `scripts/rec.ahk` binds the commands with AutoHotkey v2. Adjust the path to `rec.exe` and run the script. AHK only launches `rec.exe`; nothing stays resident.
+
+```ahk
++F9::Run '"C:\Tools\rec\rec.exe" toggle'   ; picker -> setup bar -> recording -> stop/save
++F10::Run '"C:\Tools\rec\rec.exe" full'     ; monitor under cursor -> setup bar -> recording
++F11::Run '"C:\Tools\rec\rec.exe" stop'     ; setup bar: cancel; recording: stop + save
++F12::Run '"C:\Tools\rec\rec.exe" pause'    ; pause/resume recording
++F8::Run '"C:\Tools\rec\rec.exe" abort'     ; discard active recording
+```
 
 ## Settings
 
-Optional `%USERPROFILE%\.config\rec\rec.ini` (a legacy `rec.ini` next to `rec.exe` is loaded as a fallback). The setup bar writes it on close; CLI flags override it per launch.
+Settings live in `%USERPROFILE%\.config\rec\rec.ini`. A legacy `rec.ini` next to `rec.exe` is loaded as a fallback. The setup bar writes the file on close, and CLI flags override it per launch.
 
 ```ini
 fps=30
@@ -60,14 +65,14 @@ camera=0
 mouse_highlighter=0
 ```
 
-Audio devices, gains, camera layout/resolution/FPS and highlighter options are also stored there.
+Audio devices, gains, camera layout, resolution, FPS and highlighter options live here too.
 
 ## Privacy and limits
 
-- No network, no telemetry, no installer. Reads `rec.ini`, writes the MP4, the log and `rec.ini`.
-- Windows only. Not ShareX: no tray menu, uploaders/history, image editor, annotations, GIF/FFmpeg mode, or localization.
-- Protected content (DRM, exclusive fullscreen) can capture black. WGC on Windows 10 shows the OS yellow capture border on screen (never in the MP4); use `--capture gdi` to avoid it.
-- Multi-monitor mixed-DPI geometry, real cameras and real microphones were not verified on hardware.
-- Not affiliated with ShareX. UI strings, geometry, theme tokens and icons derive from ShareX (GPL-3.0).
+- No network, no telemetry, no installer. It reads `rec.ini` and writes the MP4, the log and `rec.ini`.
+- Windows only. This is not ShareX: there is no tray menu, no uploaders or history, no image editor, annotations, GIF mode, FFmpeg mode or localization.
+- Protected content such as DRM video and exclusive fullscreen may record black. On Windows 10, WGC shows the OS yellow capture border on screen, never in the MP4. Pass `--capture gdi` to avoid the border.
+- Mixed-DPI multi-monitor setups, real cameras and real microphones have not been tested on hardware.
+- Not affiliated with ShareX. UI strings, geometry, theme tokens and icons come from ShareX (GPL-3.0).
 
 See [LICENSE](LICENSE) for GPL-3.0 terms.

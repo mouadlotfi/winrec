@@ -10,7 +10,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 
 use crate::capture::Rect;
-use crate::log_line;
+use crate::log::log_line;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -164,7 +164,6 @@ fn camera_worker(device_id: &str, want_w: u32, want_h: u32, fps: u32, latest: Ar
             return Err("camera did not provide a supported capture mode (NV12/YUY2/RGB32)".into());
         }
         log_line(format!("camera: opened name={name} id={} {}x{} fps={} subtype={:08X?}", if device_id.is_empty() { "<default>" } else { device_id }, cur_w, cur_h, fps, current_subtype.data1));
-        let mut last_sample: Option<(std::time::Instant, u64)> = None;
         let mut frames: u64 = 0;
         while !stop.load(Ordering::Relaxed) {
             let mut flags: u32 = 0;
@@ -195,12 +194,10 @@ fn camera_worker(device_id: &str, want_w: u32, want_h: u32, fps: u32, latest: Ar
                             *slot = Some(frame);
                         }
                         frames += 1;
-                        let _ = last_sample.replace((std::time::Instant::now(), frames));
                     }
                     // IMFMediaBuffer from GetBufferByIndex must be released; COM handles it.
                 }
             }
-            let _ = ts;
         }
         let _ = reader.Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32);
         log_line(format!("camera: stopped frames={frames}"));
@@ -273,12 +270,21 @@ fn clamp_u8(v: f32) -> u8 {
     v.clamp(0.0, 255.0) as u8
 }
 
+fn yuv_to_rgb(yv: f32, u: f32, v: f32) -> (u8, u8, u8) {
+    let yy = (yv - 16.0) * 1.164383;
+    let uu = u - 128.0;
+    let vv = v - 128.0;
+    let r = yy + 1.792741 * vv;
+    let g = yy - 0.213249 * uu - 0.532909 * vv;
+    let b = yy + 2.112402 * uu;
+    (clamp_u8(r), clamp_u8(g), clamp_u8(b))
+}
+
 fn convert_nv12(base: *const u8, len: usize, w: u32, h: u32, pitch: i32, out: &mut [u8]) {
     let wp = w as isize;
     let hp = h as isize;
     let stride = pitch.abs() as isize;
     let uv_base = base as isize + stride * hp;
-    let _ = base;
     for y in 0..hp {
         for x in 0..wp {
             let yv = read_u8(base, len, y * stride + x) as f32;
@@ -286,16 +292,11 @@ fn convert_nv12(base: *const u8, len: usize, w: u32, h: u32, pitch: i32, out: &m
             let cyi = y & !1;
             let u = read_u8(base, len, (uv_base - base as isize) + cyi * stride + cxi) as f32;
             let v = read_u8(base, len, (uv_base - base as isize) + cyi * stride + cxi + 1) as f32;
-            let yy = (yv - 16.0) * 1.164383;
-            let uu = u - 128.0;
-            let vv = v - 128.0;
-            let r = yy + 1.792741 * vv;
-            let g = yy - 0.213249 * uu - 0.532909 * vv;
-            let b = yy + 2.112402 * uu;
+            let (r, g, b) = yuv_to_rgb(yv, u, v);
             let o = ((y * wp + x) * 4) as usize;
-            out[o] = clamp_u8(b);
-            out[o + 1] = clamp_u8(g);
-            out[o + 2] = clamp_u8(r);
+            out[o] = b;
+            out[o + 1] = g;
+            out[o + 2] = r;
             out[o + 3] = 255;
         }
     }
@@ -310,19 +311,16 @@ fn convert_yuy2(base: *const u8, len: usize, w: u32, h: u32, pitch: i32, out: &m
         while x + 1 < wp {
             let off = y * stride + x * 2;
             let y0 = read_u8(base, len, off) as f32;
-            let u = read_u8(base, len, off + 1) as f32 - 128.0;
+            let u = read_u8(base, len, off + 1) as f32;
             let y1 = read_u8(base, len, off + 2) as f32;
-            let v = read_u8(base, len, off + 3) as f32 - 128.0;
+            let v = read_u8(base, len, off + 3) as f32;
             for (k, yv) in [y0, y1].iter().enumerate() {
-                let yy = (yv - 16.0) * 1.164383;
-                let r = yy + 1.792741 * v;
-                let g = yy - 0.213249 * u - 0.532909 * v;
-                let b = yy + 2.112402 * u;
+                let (r, g, b) = yuv_to_rgb(*yv, u, v);
                 let o = ((y * wp + x + k as isize) * 4) as usize;
                 if o + 3 < out.len() {
-                    out[o] = clamp_u8(b);
-                    out[o + 1] = clamp_u8(g);
-                    out[o + 2] = clamp_u8(r);
+                    out[o] = b;
+                    out[o + 1] = g;
+                    out[o + 2] = r;
                     out[o + 3] = 255;
                 }
             }
@@ -350,7 +348,7 @@ fn convert_rgb32(base: *const u8, len: usize, w: u32, h: u32, pitch: i32, out: &
 }
 
 /// Composites the latest camera frame into a BGRA recording frame (top-down).
-pub fn composite(frame: &mut [u8], frame_w: u32, frame_h: u32, cfg: &crate::Config, cam: &CameraFrame, region: Rect) {
+pub fn composite(frame: &mut [u8], frame_w: u32, frame_h: u32, cfg: &crate::config::Config, cam: &CameraFrame, region: Rect) {
     if cam.w == 0 || cam.h == 0 {
         return;
     }
@@ -366,14 +364,9 @@ pub fn composite(frame: &mut [u8], frame_w: u32, frame_h: u32, cfg: &crate::Conf
         2 => (margin, region_h - margin - dest_h),
         _ => (region_w - margin - dest_w, region_h - margin - dest_h),
     };
-    let clip = |v: i32, max: i32| v.clamp(0, max);
     let x0 = rx;
     let y0 = ry;
     let circle = cfg.camera_shape == 1;
-    let cx = dest_w as f64 / 2.0;
-    let cy = dest_h as f64 / 2.0;
-    let radii = (dest_w as f64 / 2.0).max(dest_h as f64 / 2.0);
-    let _ = region_h;
     for oy in 0..dest_h {
         let fy = (oy as i32 + y0).clamp(0, frame_h as i32 - 1) as u32;
         let sy = ((oy as f64 + 0.5) * cam.h as f64 / dest_h as f64) as u32;
@@ -388,7 +381,6 @@ pub fn composite(frame: &mut [u8], frame_w: u32, frame_h: u32, cfg: &crate::Conf
                 }
             }
             let fx = (ox as i32 + x0).clamp(0, frame_w as i32 - 1) as u32;
-            let _ = clip;
             let sx = ((ox as f64 + 0.5) * cam.w as f64 / dest_w as f64) as u32;
             let sx = sx.min(cam.w - 1);
             let so = ((sy * cam.w + sx) * 4) as usize;
@@ -400,5 +392,4 @@ pub fn composite(frame: &mut [u8], frame_w: u32, frame_h: u32, cfg: &crate::Conf
             }
         }
     }
-    let _ = radii;
 }

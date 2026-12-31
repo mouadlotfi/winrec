@@ -1,7 +1,6 @@
 // ShareX-style region capture overlay (RegionCaptureWindow with annotations disabled).
 // Frozen desktop screenshot + 20% dim + window/control hover + magnifier + HUD + quick capture.
 
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,17 +11,17 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT};
 use windows::Win32::System::Threading::WaitForSingleObject;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::capture::{self, CaptureMode, GdiCapture, Rect, WgcCapture};
-use crate::gfx::{self, Color, Gfx, IconDef, Paint, TextSpec, UiRect};
-use crate::recordbar::EventHandles;
-use crate::{log_line, Config};
+use crate::gfx::{self, Color, Gfx, Paint, TextSpec, UiRect};
+use crate::ipc::EventHandles;
+use crate::config::Config;
+use crate::log::log_line;
 
 const CLASS_PICKER: PCWSTR = w!("WinRecPickerV3");
 static CLASS_READY: AtomicBool = AtomicBool::new(false);
@@ -34,20 +33,6 @@ const DIM: Color = Color::argb(0x33000000); // BackgroundDimStrength 20 => 51/25
 const INFO_BG: Color = Color::hex(0x272727);
 const INFO_BORDER: Color = Color::hex(0x1F1F1F);
 const INFO_TEXT: Color = Color::hex(0xD8DADB);
-
-fn rect_valid(r: Rect) -> bool {
-    r.w >= 1 && r.h >= 1
-}
-fn rect_contains(r: Rect, x: i32, y: i32) -> bool {
-    r.w > 0 && r.h > 0 && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
-}
-fn intersect(a: Rect, b: Rect) -> Rect {
-    let l = a.x.max(b.x);
-    let t = a.y.max(b.y);
-    let r = (a.x + a.w).min(b.x + b.w);
-    let bo = (a.y + a.h).min(b.y + b.h);
-    Rect { x: l, y: t, w: (r - l).max(0), h: (bo - t).max(0) }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Interaction {
@@ -86,18 +71,14 @@ pub fn pick_region(
         selection: None,
         interaction: Interaction::None,
         press: (0.0, 0.0),
-        press_screen: (0, 0),
         cursor: (0, 0),
         cursor_f: (0.0, 0.0),
         scale: 1.0,
         mag_size: 150.0,
         mag_count: 15,
         mag_hidden: false,
-        events: session_events,
         result: None,
         done: false,
-        suppress_right_release: false,
-        last_painted_cursor: (-1, -1),
     });
 
     unsafe {
@@ -129,7 +110,6 @@ pub fn pick_region(
                 return Err(e.into());
             }
         }
-        // Initial cursor position and monitor scale.
         let (cx, cy) = crate::ui::cursor_pos();
         state.update_cursor(cx - bounds.x, cy - bounds.y);
         state.update_hover();
@@ -198,31 +178,6 @@ fn grab_frozen(bounds: Rect, mode: CaptureMode) -> Result<Vec<u8>, Box<dyn std::
     Ok(out)
 }
 
-fn monitor_scale_at(x: i32, y: i32) -> f32 {
-    unsafe {
-        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
-        let mut dx = 96u32;
-        let mut dy = 96u32;
-        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
-            dx as f32 / 96.0
-        } else {
-            1.0
-        }
-    }
-}
-
-fn monitor_rect_at_point(x: i32, y: i32) -> Rect {
-    unsafe {
-        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            Rect { x: mi.rcMonitor.left, y: mi.rcMonitor.top, w: mi.rcMonitor.right - mi.rcMonitor.left, h: mi.rcMonitor.bottom - mi.rcMonitor.top }
-        } else {
-            Rect { x: 0, y: 0, w: 1, h: 1 }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Window / control detection (WindowsRectangleList)
 // ---------------------------------------------------------------------------
@@ -230,8 +185,6 @@ fn monitor_rect_at_point(x: i32, y: i32) -> Rect {
 struct WinEntry {
     is_window: bool,
     rect: Rect,
-    #[allow(dead_code)]
-    hwnd: HWND,
 }
 
 fn detect_windows(screen: Rect) -> Vec<Rect> {
@@ -244,7 +197,6 @@ fn detect_windows(screen: Rect) -> Vec<Rect> {
         }
         let _ = EnumWindows(Some(enum_top), LPARAM((&mut handles as *mut Vec<HWND>) as isize));
         let mut entries: Vec<WinEntry> = Vec::new();
-        let mut parent_handles: HashSet<isize> = HashSet::new();
         for hwnd in handles {
             if !IsWindowVisible(hwnd).as_bool() {
                 continue;
@@ -284,48 +236,42 @@ fn detect_windows(screen: Rect) -> Vec<Rect> {
             if wrect.w <= 0 || wrect.h <= 0 {
                 continue;
             }
-            // Collect child controls intersected with this top-level window.
-            if parent_handles.insert(hwnd.0 as isize) {
-                let mut kids: Vec<HWND> = Vec::new();
-                unsafe extern "system" fn enum_child(h: HWND, lp: LPARAM) -> BOOL {
-                    let v = &mut *(lp.0 as *mut Vec<HWND>);
-                    v.push(h);
-                    BOOL(1)
-                }
-                let mut clip = wrect;
-                let _ = EnumChildWindows(Some(hwnd), Some(enum_child), LPARAM((&mut kids as *mut Vec<HWND>) as isize));
-                for kid in kids {
-                    if !IsWindowVisible(kid).as_bool() {
-                        continue;
-                    }
-                    let mut kr = RECT::default();
-                    if GetWindowRect(kid, &mut kr).is_err() {
-                        continue;
-                    }
-                    let krect = intersect(
-                        Rect { x: kr.left, y: kr.top, w: kr.right - kr.left, h: kr.bottom - kr.top },
-                        clip,
-                    );
-                    if krect.w > 0 && krect.h > 0 {
-                        entries.push(WinEntry { is_window: false, rect: krect, hwnd: kid });
-                    }
-                }
-                let _ = &mut clip;
+            let mut kids: Vec<HWND> = Vec::new();
+            unsafe extern "system" fn enum_child(h: HWND, lp: LPARAM) -> BOOL {
+                let v = &mut *(lp.0 as *mut Vec<HWND>);
+                v.push(h);
+                BOOL(1)
             }
-            // Client area if it differs from the window frame.
+            let clip = wrect;
+            let _ = EnumChildWindows(Some(hwnd), Some(enum_child), LPARAM((&mut kids as *mut Vec<HWND>) as isize));
+            for kid in kids {
+                if !IsWindowVisible(kid).as_bool() {
+                    continue;
+                }
+                let mut kr = RECT::default();
+                if GetWindowRect(kid, &mut kr).is_err() {
+                    continue;
+                }
+                let krect = Rect::intersection(
+                    Rect { x: kr.left, y: kr.top, w: kr.right - kr.left, h: kr.bottom - kr.top },
+                    clip,
+                );
+                if krect.w > 0 && krect.h > 0 {
+                    entries.push(WinEntry { is_window: false, rect: krect });
+                }
+            }
             let mut cr = RECT::default();
             if GetClientRect(hwnd, &mut cr).is_ok() && cr.right > cr.left && cr.bottom > cr.top {
                 let mut tl = POINT { x: 0, y: 0 };
                 if ClientToScreen(hwnd, &mut tl).as_bool() {
                     let crect = Rect { x: tl.x, y: tl.y, w: cr.right, h: cr.bottom };
                     if crect.x != wrect.x || crect.y != wrect.y || crect.w != wrect.w || crect.h != wrect.h {
-                        entries.push(WinEntry { is_window: false, rect: crect, hwnd });
+                        entries.push(WinEntry { is_window: false, rect: crect });
                     }
                 }
             }
-            entries.push(WinEntry { is_window: true, rect: wrect, hwnd });
+            entries.push(WinEntry { is_window: true, rect: wrect });
         }
-        // Drop non-window rects contained by an earlier accepted rect; keep top-level windows.
         let mut result: Vec<Rect> = Vec::new();
         for e in entries {
             if !e.is_window {
@@ -336,9 +282,8 @@ fn detect_windows(screen: Rect) -> Vec<Rect> {
                     continue;
                 }
             }
-            // Only keep rects that intersect the virtual screen, clipped to it.
-            let clipped = intersect(e.rect, screen);
-            if rect_valid(clipped) {
+            let clipped = Rect::intersection(e.rect, screen);
+            if clipped.is_valid() {
                 result.push(clipped);
             }
         }
@@ -361,18 +306,14 @@ struct State {
     selection: Option<Rect>, // image coords
     interaction: Interaction,
     press: (f32, f32),
-    press_screen: (i32, i32),
     cursor: (i32, i32),
     cursor_f: (f32, f32),
     scale: f32,
     mag_size: f32,
     mag_count: i32,
     mag_hidden: bool,
-    events: EventHandles,
     result: Option<Rect>,
     done: bool,
-    suppress_right_release: bool,
-    last_painted_cursor: (i32, i32),
 }
 
 impl State {
@@ -392,7 +333,7 @@ impl State {
         self.cursor_f = self.clamp_point((cx as f32, cy as f32));
         let sx = self.bounds.x + self.cursor.0;
         let sy = self.bounds.y + self.cursor.1;
-        self.scale = monitor_scale_at(sx, sy).max(0.5);
+        self.scale = capture::monitor_scale_at(sx, sy).max(0.5);
     }
 
     fn valid_selection(&self) -> Option<Rect> {
@@ -414,15 +355,15 @@ impl State {
         self.hover = self
             .windows
             .iter()
-            .find(|r| rect_contains(**r, sx, sy))
-            .map(|r| intersect(Rect { x: r.x - self.bounds.x, y: r.y - self.bounds.y, w: r.w, h: r.h }, img))
+            .find(|r| r.contains_point(sx, sy))
+            .map(|r| Rect::intersection(Rect { x: r.x - self.bounds.x, y: r.y - self.bounds.y, w: r.w, h: r.h }, img))
             .filter(|r| r.w > 0 && r.h > 0);
     }
 
     fn complete(&mut self, rect_img: Rect) {
         let vs = self.bounds;
         let phys = Rect { x: vs.x + rect_img.x, y: vs.y + rect_img.y, w: rect_img.w, h: rect_img.h };
-        let clipped = intersect(phys, vs);
+        let clipped = Rect::intersection(phys, vs);
         if clipped.w >= 2 && clipped.h >= 2 {
             self.result = Some(clipped);
         } else {
@@ -443,8 +384,8 @@ impl State {
     fn complete_active_monitor(&mut self) {
         let sx = self.bounds.x + self.cursor.0;
         let sy = self.bounds.y + self.cursor.1;
-        let mr = monitor_rect_at_point(sx, sy);
-        let img = intersect(
+        let mr = capture::monitor_rect_at_point(sx, sy);
+        let img = Rect::intersection(
             Rect { x: mr.x - self.bounds.x, y: mr.y - self.bounds.y, w: mr.w, h: mr.h },
             Rect { x: 0, y: 0, w: self.pw(), h: self.ph() },
         );
@@ -497,17 +438,14 @@ impl State {
         c.max(3)
     }
 
-    fn on_mouse_move(&mut self, lparam: LPARAM, shift: bool, ctrl: bool) {
-        // Screen coordinates converted to image pixel coordinates.
+    fn on_mouse_move(&mut self, lparam: LPARAM, shift: bool) {
         let mut pt = POINT { x: crate::ui::loword(lparam), y: crate::ui::hiword(lparam) };
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
         }
         let ix = pt.x - self.bounds.x;
         let iy = pt.y - self.bounds.y;
-        let old_scale = self.scale;
         self.update_cursor(ix, iy);
-        let _ = old_scale;
         let p = self.cursor_f;
         match self.interaction {
             Interaction::None => {
@@ -523,14 +461,6 @@ impl State {
                 }
             }
             Interaction::Creating => {
-                if ctrl && self.selection.is_some() {
-                    // Ctrl drag moves the selection while creating (ShareX behavior).
-                    let old = self.selection.unwrap();
-                    let ndx = p.0 - self.press.0;
-                    let ndy = p.1 - self.press.1;
-                    let _ = (ndx, ndy);
-                    let _ = old;
-                }
                 self.selection = Some(self.create_selection(self.press, p, shift));
             }
         }
@@ -547,13 +477,11 @@ impl State {
         let iy = pt.y - self.bounds.y;
         self.update_cursor(ix, iy);
         self.press = self.cursor_f;
-        self.press_screen = (ix, iy);
-        self.suppress_right_release = false;
         let hovered = self
             .windows
             .iter()
-            .find(|r| rect_contains(**r, pt.x, pt.y))
-            .map(|r| intersect(Rect { x: r.x - self.bounds.x, y: r.y - self.bounds.y, w: r.w, h: r.h }, Rect { x: 0, y: 0, w: self.pw(), h: self.ph() }))
+            .find(|r| r.contains_point(pt.x, pt.y))
+            .map(|r| Rect::intersection(Rect { x: r.x - self.bounds.x, y: r.y - self.bounds.y, w: r.w, h: r.h }, Rect { x: 0, y: 0, w: self.pw(), h: self.ph() }))
             .filter(|r| r.w > 0 && r.h > 0);
         if let Some(h) = hovered {
             self.selection = Some(h);
@@ -597,12 +525,11 @@ impl State {
             }
         }
         if inter == Interaction::PendingHover || inter == Interaction::Creating {
-            // Invalid drag: fall back to the window under the pointer, if any.
             let (px, py) = self.cursor;
             let sx = self.bounds.x + px;
             let sy = self.bounds.y + py;
-            if let Some(r) = self.windows.iter().find(|r| rect_contains(**r, sx, sy)).copied() {
-                let h = intersect(Rect { x: r.x - self.bounds.x, y: r.y - self.bounds.y, w: r.w, h: r.h }, Rect { x: 0, y: 0, w: self.pw(), h: self.ph() });
+            if let Some(r) = self.windows.iter().find(|r| r.contains_point(sx, sy)).copied() {
+                let h = Rect::intersection(Rect { x: r.x - self.bounds.x, y: r.y - self.bounds.y, w: r.w, h: r.h }, Rect { x: 0, y: 0, w: self.pw(), h: self.ph() });
                 if h.w >= MIN_SIZE as i32 && h.h >= MIN_SIZE as i32 {
                     self.complete(h);
                     return;
@@ -621,7 +548,6 @@ impl State {
             }
             self.interaction = Interaction::None;
             self.selection = None;
-            self.suppress_right_release = true;
             self.update_hover();
             self.paint();
         } else {
@@ -666,7 +592,7 @@ impl State {
         self.paint();
     }
 
-    fn on_key(&mut self, vk: u16, shift: bool, ctrl: bool) {
+    fn on_key(&mut self, vk: u16, shift: bool) {
         match vk {
             v if v == VK_SPACE.0 => self.complete_full(),
             v if v == VK_OEM_3.0 => self.complete_active_monitor(),
@@ -691,7 +617,6 @@ impl State {
                 } else {
                     self.update_hover();
                 }
-                let _ = ctrl;
                 self.paint();
                 return;
             }
@@ -709,12 +634,10 @@ impl State {
         }
     }
 
-    fn info_panel(&self, p: &Paint, text: &str, s: f32) -> (f32, f32, f32, f32, TextSpec) {
+    fn info_panel(&self, p: &Paint, text: &str, s: f32) -> (f32, f32) {
         let spec = TextSpec::semi(12.0 * s);
         let (tw, th) = p.gfx.measure(text, &spec, 100000.0);
-        let w = tw + 14.0 * s;
-        let h = th.max(15.0 * s) + 8.0 * s;
-        (w, h, tw, th, spec)
+        (tw + 14.0 * s, th.max(15.0 * s) + 8.0 * s)
     }
 
     fn paint(&mut self) {
@@ -723,18 +646,15 @@ impl State {
         let p = Paint { rt: rt_base, gfx: &self.gfx };
         unsafe {
             let _ = rt_base.BeginDraw();
-            // Clear to black.
             let black = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
             let _ = rt_base.Clear(Some(&black));
         }
         let w = self.pw() as f32;
         let h = self.ph() as f32;
-        // 1. Frozen screenshot at 1:1.
         let base_bmp = gfx::create_bgra_bitmap(rt_base, self.pw() as u32, self.ph() as u32, &self.pixels);
         if let Some(bmp) = &base_bmp {
             gfx::draw_bitmap(rt_base, bmp, UiRect::new(0.0, 0.0, w, h), 1.0, None, true);
         }
-        // 2. Dim outside active rect.
         let active = self.active_rect();
         if let Some(a) = active {
             let r = a.x as f32;
@@ -748,13 +668,11 @@ impl State {
         } else {
             p.fill_rect(UiRect::new(0.0, 0.0, w, h), DIM);
         }
-        // 3. Ant outline (solid accent + black ant dashes), centered crosshair.
         if let Some(a) = active {
             draw_ant_rect(&p, a.x as f32, a.y as f32, a.w as f32, a.h as f32);
             if self.valid_selection().is_some() {
                 let cx = (a.x as f32 + a.w as f32 / 2.0).floor() as i32;
                 let cy = (a.y as f32 + a.h as f32 / 2.0).floor() as i32;
-                // Halo pixel cross at center-1, accent cross at center.
                 p.fill_rect(UiRect::new((cx - 1 - 10) as f32, (cy - 1) as f32, 21.0, 1.0), HALO);
                 p.fill_rect(UiRect::new((cx - 1) as f32, (cy - 1 - 10) as f32, 1.0, 21.0), HALO);
                 p.fill_rect(UiRect::new((cx - 10) as f32, cy as f32, 21.0, 1.0), ACCENT);
@@ -762,25 +680,21 @@ impl State {
             }
         }
 
-        // 4. HUD: magnifier + pointer info, selection info.
         let s = self.scale.max(0.5);
-        // Monitor bounds containing the pointer (image coords).
         let pointer_screen = (self.bounds.x + self.cursor.0, self.bounds.y + self.cursor.1);
-        let mon = monitor_rect_at_point(pointer_screen.0, pointer_screen.1);
-        let area = intersect(
+        let mon = capture::monitor_rect_at_point(pointer_screen.0, pointer_screen.1);
+        let area = Rect::intersection(
             Rect { x: mon.x - self.bounds.x, y: mon.y - self.bounds.y, w: mon.w, h: mon.h },
             Rect { x: 0, y: 0, w: self.pw(), h: self.ph() },
         );
         let area = UiRect::new(area.x as f32, area.y as f32, area.w as f32, area.h as f32);
 
-        // Pointer info text: "X: sx Y: sy" (screen coordinates).
         let sx = self.bounds.x + self.cursor.0;
         let sy = self.bounds.y + self.cursor.1;
         let pointer_text = format!("X: {sx} Y: {sy}");
-        let (pw_info, ph_info, _, _, pinfo_spec) = self.info_panel(&p, &pointer_text, s);
+        let (pw_info, ph_info) = self.info_panel(&p, &pointer_text, s);
 
         if !self.mag_hidden {
-            // Panel dimensions.
             let outer = (self.mag_size + 2.0) * s;
             let inner_r = (self.mag_size / 2.0) * s;
             let outer_r = outer / 2.0;
@@ -803,15 +717,11 @@ impl State {
             let cx = x + panel_w / 2.0;
             let cy = y + outer_r;
 
-            // Outer white ring (152 DIP) then clipped inner content (150 DIP).
             p.fill_ellipse(cx, cy, outer_r, outer_r, Color::hex(0xFFFFFF));
 
-            // Build magnifier texture from the screenshot around the cursor (edge clamped).
             let count = self.mag_count.max(3);
             let radius = count / 2;
             let mut tex = vec![0u8; (count * count * 4) as usize];
-            let wipe = (self.pw() as usize) * 22;
-            let _ = wipe;
             let center_x = self.cursor_f.0.round() as i32;
             let center_y = self.cursor_f.1.round() as i32;
             for yy in 0..count {
@@ -825,7 +735,6 @@ impl State {
                     }
                 }
             }
-            // Clip to the circular content using a D2D layer with an ellipse mask.
             let clip_res = unsafe {
                 let ellipse = D2D1_ELLIPSE {
                     point: Vector2 { X: cx, Y: cy },
@@ -871,29 +780,25 @@ impl State {
                     gfx::draw_bitmap(rt_base, &mag_bmp, dst, 1.0, None, true);
                 }
             }
-            // Black inner ring, 1 DIP.
             p.stroke_ellipse(cx, cy, inner_r, inner_r, Color::hex(0x000000), 1.0 * s);
 
-            // Pointer info pill centered under the magnifier.
             let info_x = x + (panel_w - pw_info) / 2.0;
             let info_y = y + outer + spacing;
-            draw_info_pill(&p, info_x, info_y, pw_info, ph_info, s, &pointer_text, pinfo_spec);
+            draw_info_pill(&p, info_x, info_y, pw_info, ph_info, s, &pointer_text);
         } else {
-            // No magnifier (scrolled away): keep the pointer pill next to the cursor.
             let offset = 18.0 * s;
             let info_x = (self.cursor_f.0 + offset).round().clamp(area.x, (area.right() - pw_info).max(area.x));
             let info_y = (self.cursor_f.1 + offset).round().clamp(area.y, (area.bottom() - ph_info).max(area.y));
-            draw_info_pill(&p, info_x, info_y, pw_info, ph_info, s, &pointer_text, pinfo_spec);
+            draw_info_pill(&p, info_x, info_y, pw_info, ph_info, s, &pointer_text);
         }
 
-        // Selection info pill (size/position of selection or hovered window).
         if let Some(a) = active {
             let selx = self.bounds.x + a.x;
             let sely = self.bounds.y + a.y;
             let text = format!("X: {selx} Y: {sely} W: {} H: {}", a.w, a.h);
-            let (sw, sh, _, _, spec) = self.info_panel(&p, &text, s);
-            let anchor_mon = monitor_rect_at_point(selx, self.bounds.y + a.y + a.h - 1);
-            let mut ar = intersect(
+            let (sw, sh) = self.info_panel(&p, &text, s);
+            let anchor_mon = capture::monitor_rect_at_point(selx, self.bounds.y + a.y + a.h - 1);
+            let mut ar = Rect::intersection(
                 Rect { x: anchor_mon.x - self.bounds.x, y: anchor_mon.y - self.bounds.y, w: anchor_mon.w, h: anchor_mon.h },
                 Rect { x: 0, y: 0, w: self.pw(), h: self.ph() },
             );
@@ -903,8 +808,8 @@ impl State {
             let mut x = a.x as f32;
             let mut y = (a.y + a.h) as f32 + 8.0 * s;
             if y + sh > (ar.y + ar.h) as f32 {
-                let top_mon = monitor_rect_at_point(selx, self.bounds.y + a.y);
-                let ar2 = intersect(
+                let top_mon = capture::monitor_rect_at_point(selx, self.bounds.y + a.y);
+                let ar2 = Rect::intersection(
                     Rect { x: top_mon.x - self.bounds.x, y: top_mon.y - self.bounds.y, w: top_mon.w, h: top_mon.h },
                     Rect { x: 0, y: 0, w: self.pw(), h: self.ph() },
                 );
@@ -917,17 +822,16 @@ impl State {
                 x = x.clamp(ar.x as f32, ((ar.x + ar.w) as f32 - sw).max(ar.x as f32));
                 y = y.clamp(ar.y as f32, ((ar.y + ar.h) as f32 - sh).max(ar.y as f32));
             }
-            draw_info_pill(&p, x, y, sw, sh, s, &text, spec);
+            draw_info_pill(&p, x, y, sw, sh, s, &text);
         }
 
         unsafe {
             let _ = rt_base.EndDraw(None, None);
         }
-        self.last_painted_cursor = self.cursor;
     }
 }
 
-fn draw_info_pill(p: &Paint, x: f32, y: f32, w: f32, h: f32, s: f32, text: &str, spec: TextSpec) {
+fn draw_info_pill(p: &Paint, x: f32, y: f32, w: f32, h: f32, s: f32, text: &str) {
     let r = UiRect::new(x, y, w, h);
     p.fill_round_rect(r, 5.0 * s, INFO_BG);
     p.stroke_round_rect(UiRect::new(x + 0.5, y + 0.5, w - 1.0, h - 1.0), 5.0 * s, INFO_BORDER, 1.0);
@@ -937,7 +841,6 @@ fn draw_info_pill(p: &Paint, x: f32, y: f32, w: f32, h: f32, s: f32, text: &str,
         TextSpec::semi(12.0 * s).align(gfx::Align::Center),
         INFO_TEXT,
     );
-    let _ = spec;
 }
 
 fn draw_ant_rect(p: &Paint, x: f32, y: f32, w: f32, h: f32) {
@@ -962,7 +865,7 @@ fn draw_magnifier_grid(p: &Paint, cx: f32, cy: f32, r: f32, count: i32) {
     let top = cy - r;
     let size = r * 2.0;
     let cell = size / count as f32;
-    let grid = Color::rgba(0.0, 0.0, 0.0, 75.0 / 255.0); // 75/255 black
+    let grid = Color::rgba(0.0, 0.0, 0.0, 75.0 / 255.0);
     for i in 1..count {
         let x = left + i as f32 * cell;
         p.fill_rect(UiRect::new(x - 0.5, top, 1.0, size), grid);
@@ -974,19 +877,16 @@ fn draw_magnifier_grid(p: &Paint, cx: f32, cy: f32, r: f32, count: i32) {
     let ct = top + center as f32 * cell;
     let cr = cl + cell;
     let cb = ct + cell;
-    // Accent quarter outlines around the center pixel at 75/255 opacity.
     let accent = ACCENT.fade(75.0 / 255.0);
     p.fill_rect(UiRect::new(left, ct, cl - left, 1.0), accent);
     p.fill_rect(UiRect::new(cr, ct, left + size - cr, 1.0), accent);
     p.fill_rect(UiRect::new(cl, top, 1.0, ct - top), accent);
     p.fill_rect(UiRect::new(cl, cb, 1.0, top + size - cb), accent);
-    // Black outline around the center pixel.
     let black = Color::hex(0x000000);
     p.fill_rect(UiRect::new(cl - 1.0, ct - 1.0, cell + 2.0, 1.0), black);
     p.fill_rect(UiRect::new(cl - 1.0, cb, cell + 2.0, 1.0), black);
     p.fill_rect(UiRect::new(cl - 1.0, ct - 1.0, 1.0, cell + 2.0), black);
     p.fill_rect(UiRect::new(cr, ct - 1.0, 1.0, cell + 2.0), black);
-    let _ = (IconDef { prims: &[], slash: false });
 }
 
 unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1009,8 +909,7 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_MOUSEMOVE => {
             if let Some(st) = state_of(hwnd) {
                 let shift = crate::ui::shift_down();
-                let ctrl = crate::ui::ctrl_down();
-                st.on_mouse_move(lp, shift, ctrl);
+                st.on_mouse_move(lp, shift);
             }
             LRESULT(0)
         }
@@ -1032,7 +931,7 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             LRESULT(0)
         }
-        WM_RBUTTONDOWN | WM_RBUTTONUP => {
+        WM_RBUTTONDOWN => {
             if let Some(st) = state_of(hwnd) {
                 st.on_right_button();
             }
@@ -1050,8 +949,7 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             if let Some(st) = state_of(hwnd) {
                 let vk = wp.0 as u16;
                 let shift = crate::ui::shift_down();
-                let ctrl = crate::ui::ctrl_down();
-                st.on_key(vk, shift, ctrl);
+                st.on_key(vk, shift);
             }
             LRESULT(0)
         }

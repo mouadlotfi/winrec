@@ -7,11 +7,11 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture;
-use crate::gfx::{Color, Gfx, IconDef, Layer, Paint, TextSpec, UiRect};
+use crate::gfx::{Gfx, Layer, TextSpec, UiRect};
 use crate::icons_gen as ic;
 use crate::theme;
 
@@ -71,9 +71,6 @@ impl PopupState {
                     let c = if pressed == Some(i) { palette.control_bg } else { palette.control_hover };
                     p.fill_round_rect(r, 4.0, c);
                 }
-                // Check / radio indicator column.
-                let (tw, _) = p.gfx.measure(label, &TextSpec::ui(13.0), 10000.0);
-                let _ = tw;
                 let icon_x = r.x + 8.0;
                 if *checked {
                     p.icon(&ic::CHECK, icon_x, r.y + (ITEM_H - 14.0) / 2.0, 14.0, palette.text, Some(bg));
@@ -101,7 +98,6 @@ impl PopupState {
     }
 }
 
-const WM_ITEM_SELECTED: u32 = WM_APP + 5;
 
 /// Shows a popup menu anchored at physical pixel (x, y) (top-left of the popup).
 /// Returns the chosen item index. `owner` must stay alive; focus is restored afterwards.
@@ -125,7 +121,6 @@ pub fn show(
         let d = GetDpiForWindow(owner);
         if d > 0 { d as f32 / 96.0 } else { 1.0 }
     };
-    // Measure labels for width (use a temporary measurement: DWrite via Gfx directly).
     let spec = TextSpec::ui(13.0);
     let mut max_tw = 0.0f32;
     for (label, _) in items {
@@ -177,7 +172,7 @@ pub fn show(
     unsafe {
         if !CLASS_READY.swap(true, Ordering::SeqCst) {
             let hinst = GetModuleHandleW(None).unwrap_or(HMODULE(std::ptr::null_mut()));
-            let mut wc = WNDCLASSEXW {
+            let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(popup_proc),
                 hInstance: HINSTANCE(hinst.0),
@@ -185,7 +180,6 @@ pub fn show(
                 ..Default::default()
             };
             let _ = RegisterClassExW(&wc);
-            let _ = &mut wc;
         }
         let hinst = crate::ui::module_instance();
         let ptr = (&mut *state) as *mut PopupState;

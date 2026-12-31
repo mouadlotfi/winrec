@@ -5,13 +5,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::audio::{self, AudioConfig};
+use crate::audio;
 use crate::camera::CameraFeed;
 use crate::highlighter::Highlighter;
 use crate::capture::{CaptureSource, Rect};
 use crate::encoder::Encoder;
 use crate::nv12;
-use crate::{log_line, Config, MediaMsg};
+use crate::config::Config;
+use crate::log::log_line;
+use crate::media::MediaMsg;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -96,8 +98,6 @@ impl Recorder {
         self.handle.as_ref().map(|h| h.is_finished()).unwrap_or(true)
     }
 
-    /// Joins the worker, removes the file if `discard` or the worker failed,
-    /// and logs the final outcome.
     pub fn finish(mut self, discard: bool) -> Result<()> {
         self.stop.store(true, Ordering::Relaxed);
         let result: Result<()> = match self.handle.take() {
@@ -161,14 +161,7 @@ fn record_worker(
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let audio_cfg = AudioConfig {
-        system: cfg.system_audio,
-        system_device: cfg.system_audio_device.clone(),
-        system_gain: cfg.system_audio_gain,
-        mic: cfg.mic,
-        mic_device: cfg.mic_device.clone(),
-        mic_gain: cfg.mic_gain,
-    };
+    let audio_cfg = cfg.audio_config();
     log_line(format!(
         "record: region={},{} {}x{} fps={} bitrate_kbps={} audio={} cursor={} capture={:?} out={}",
         rect.x,

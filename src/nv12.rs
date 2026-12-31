@@ -38,7 +38,7 @@ pub fn bgra_to_nv12(src: &[u8], width: usize, height: usize, dst: &mut Vec<u8>) 
             let bs = b00 + b01 + b10 + b11;
             let u = ((-38 * rs - 74 * gs + 112 * bs + 512) >> 10) + 128;
             let v = ((112 * rs - 94 * gs - 18 * bs + 512) >> 10) + 128;
-            let uv = uv_out + x; // x is even, so equals (x/2)*2
+            let uv = uv_out + x;
             dst[uv] = u.clamp(0, 255) as u8;
             dst[uv + 1] = v.clamp(0, 255) as u8;
         }

@@ -11,20 +11,25 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture::{self, Rect};
 use crate::devices::{self, DeviceLists};
-use crate::gfx::{Align, Color, Font, Gfx, IconDef, Layer, Paint, TextSpec, UiRect, VAlign};
+use crate::gfx::{Align, Color, Gfx, IconDef, Layer, Paint, TextSpec, UiRect};
 use crate::icons_gen as ic;
 use crate::popup::{self, MenuStyle};
-use crate::recordbar::EventHandles;
+use crate::ipc::EventHandles;
 use crate::theme::{self, Palette};
 use crate::tip::Tooltip;
-use crate::{log_line, Config};
+use crate::ui::WM_MOUSE_LEAVE;
+use crate::config::Config;
+use crate::log::log_line;
 
 const CLASS_SETUP: windows::core::PCWSTR = w!("WinRecSetupBarV3");
 const CLASS_SETUP_BORDER: windows::core::PCWSTR = w!("WinRecSetupBorderV3");
-const WM_MOUSE_LEAVE: u32 = 0x02A3;
 static CLASSES_READY: AtomicBool = AtomicBool::new(false);
 const GOLD: Color = Color::hex(0xDAA520);
 const BTN_H: f32 = 36.0;
+const CAM_SHAPES: [&str; 2] = ["Rectangle", "Circle"];
+const CAM_POSITIONS: [&str; 4] = ["Top left", "Top right", "Bottom left", "Bottom right"];
+const CAM_RESOLUTIONS: [&str; 3] = ["640 × 480", "1280 × 720", "1920 × 1080"];
+const HL_MODES: [&str; 2] = ["Circle highlight", "Ripple"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToggleId {
@@ -46,7 +51,6 @@ enum SliderId {
 enum ComboId {
     SysDevice,
     MicDevice,
-    CamDevice,
     CamShape,
     CamPos,
     CamRes,
@@ -110,7 +114,7 @@ enum BarKind {
     Grip,
     Record,
     Toggle { on: bool, label: &'static str, status: bool },
-    Arrow { label: &'static str },
+    Arrow,
     Options,
     Close,
 }
@@ -129,21 +133,19 @@ struct BarCtl {
 enum PColor {
     Text,
     Muted,
-    Accent,
 }
 
 #[derive(Clone)]
 enum PKind {
     Text { text: String, spec: TextSpec, color: PColor },
     Combo { text: String, enabled: bool },
-    IconBtn { icon: &'static IconDef, enabled: bool },
-    Slider { fraction: f32, enabled: bool },
+    IconBtn { icon: &'static IconDef, enabled: bool, framed: bool },
+    Slider { fraction: f32 },
     Num { text: String, enabled: bool },
     Check { label: String, checked: bool, enabled: bool },
     Tab { label: String, selected: bool },
     Preview,
     Swatch { color: Color, enabled: bool },
-    Help { text: String },
 }
 
 #[derive(Clone)]
@@ -170,7 +172,7 @@ impl Layout {
     fn hit_act(&self, x: f32, y: f32) -> Option<Act> {
         for it in self.items.iter().rev() {
             if let Some(a) = it.act {
-                if it.rect.contains(x, y) && self.act_enabled(a) {
+                if it.rect.contains(x, y) {
                     return Some(a);
                 }
             }
@@ -188,13 +190,6 @@ impl Layout {
             }
         }
         None
-    }
-    fn act_enabled(&self, a: Act) -> bool {
-        match a {
-            Act::Combo(_) | Act::Refresh | Act::NumField(_) | Act::NumInc(_) | Act::NumDec(_) | Act::Check(_) | Act::Tab(_) | Act::PanelClose | Act::Swatch(_) => true,
-            Act::Slider(_) => true,
-            _ => true,
-        }
     }
     fn rect_of(&self, a: Act) -> Option<UiRect> {
         self.items.iter().find(|i| i.act == Some(a)).map(|i| i.rect)
@@ -224,7 +219,7 @@ enum PopupResult {
     Combo(ComboId),
 }
 
-pub fn run(cfg: &mut Config, region: Rect, events: EventHandles, debug_ui_capture: bool) -> Result<bool, String> {
+pub fn run(cfg: &mut Config, region: Rect, events: EventHandles) -> Result<bool, String> {
     let gfx = Gfx::new()?;
     let lists = devices::enumerate();
     let mut state = Box::new(State {
@@ -257,8 +252,6 @@ pub fn run(cfg: &mut Config, region: Rect, events: EventHandles, debug_ui_captur
         events,
         done: false,
         result: false,
-        debug_ui_capture,
-        last_paint: std::time::Instant::now(),
         tip: None,
         tip_hover: None,
         tip_since: std::time::Instant::now(),
@@ -313,7 +306,6 @@ pub fn run(cfg: &mut Config, region: Rect, events: EventHandles, debug_ui_captur
         state.refresh();
         crate::ui::focus_window(hwnd);
         crate::ui::show_noactivate(border_hwnd);
-        let _ = debug_ui_capture;
         state.refresh();
     }
 
@@ -508,8 +500,6 @@ struct State {
     events: EventHandles,
     done: bool,
     result: bool,
-    debug_ui_capture: bool,
-    last_paint: std::time::Instant,
     tip: Option<Tooltip>,
     tip_hover: Option<Act>,
     tip_since: std::time::Instant,
@@ -520,6 +510,20 @@ struct State {
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
+
+fn delay_label(secs: f32) -> String {
+    if (secs - 1.0).abs() < 0.01 {
+        "1 second".to_string()
+    } else if (secs - secs.round()).abs() < 0.01 {
+        format!("{} seconds", secs.round() as u32)
+    } else {
+        format!("{secs:.2} seconds")
+    }
+}
+
+fn options(labels: &[&str], selected: u32) -> Vec<(String, bool)> {
+    labels.iter().enumerate().map(|(i, s)| (s.to_string(), selected as usize == i)).collect()
+}
 
 fn digital_clip(viewport_w: f32, natural_w: f32) -> bool {
     viewport_w + 0.5 < natural_w
@@ -545,10 +549,6 @@ fn truncate(gfx: &Gfx, text: &str, spec: &TextSpec, max_w: f32) -> String {
 }
 
 impl State {
-    fn ui_font(&self) -> TextSpec {
-        TextSpec::ui(13.0)
-    }
-
     fn source_available(&self, t: ToggleId) -> bool {
         match t {
             ToggleId::SystemAudio => {
@@ -590,22 +590,12 @@ impl State {
     fn set_toggle(&mut self, t: ToggleId, v: bool) {
         match t {
             ToggleId::Delay => self.cfg.start_delay_enabled = v,
-            ToggleId::SystemAudio => { self.cfg.system_audio = v; self.sync_legacy_audio(); }
-            ToggleId::Mic => { self.cfg.mic = v; self.sync_legacy_audio(); }
+            ToggleId::SystemAudio => self.cfg.system_audio = v,
+            ToggleId::Mic => self.cfg.mic = v,
             ToggleId::Camera => self.cfg.camera = v,
             ToggleId::Cursor => self.cfg.cursor = v,
             ToggleId::Highlighter => self.cfg.mouse_highlighter = v,
         }
-    }
-
-    fn sync_legacy_audio(&mut self) {
-        self.cfg.audio = if self.cfg.system_audio {
-            crate::audio::AudioSource::System
-        } else if self.cfg.mic {
-            crate::audio::AudioSource::Mic
-        } else {
-            crate::audio::AudioSource::None
-        };
     }
 
     fn missing_source(&self) -> Option<(ToggleId, &'static str)> {
@@ -658,14 +648,7 @@ impl State {
         if !self.cfg.start_delay_enabled {
             "Off".to_string()
         } else {
-            match self.cfg.start_delay_secs {
-                x if (x - 1.0).abs() < 0.01 => "1 second".to_string(),
-                x if (x - 2.0).abs() < 0.01 => "2 seconds".to_string(),
-                x if (x - 3.0).abs() < 0.01 => "3 seconds".to_string(),
-                x if (x - 4.0).abs() < 0.01 => "4 seconds".to_string(),
-                x if (x - 5.0).abs() < 0.01 => "5 seconds".to_string(),
-                x => format!("{x:.2} seconds"),
-            }
+            delay_label(self.cfg.start_delay_secs)
         }
     }
 
@@ -737,7 +720,6 @@ impl State {
         let row_y = 3.0f32;
         let btn_y = row_y + 2.0;
 
-        // Grip (24x36, no margin).
         bar.push(BarCtl {
             act: Act::Grip,
             rect: UiRect::new(x, btn_y, 24.0, BTN_H),
@@ -748,7 +730,6 @@ impl State {
         });
         x += 24.0;
 
-        // Record button.
         let rec_w = if labels {
             (20.0 + 2.0 + 16.0 + 6.0 + gfx.measure("Record", &TextSpec::ui(13.0), 100000.0).0).max(38.0)
         } else {
@@ -766,7 +747,6 @@ impl State {
         });
         x += rec_w + 3.0;
 
-        // Start delay split.
         let delay_w = self.button_base_width("Start delay", true);
         let delay_on = self.cfg.start_delay_enabled;
         bar.push(BarCtl {
@@ -781,14 +761,13 @@ impl State {
         bar.push(BarCtl {
             act: Act::Arrow(ToggleId::Delay),
             rect: UiRect::new(x, btn_y, 30.0, BTN_H),
-            kind: BarKind::Arrow { label: "Start delay options" },
+            kind: BarKind::Arrow,
             scroll: false,
             icon: &ic::CHEVRON_DOWN,
             enabled: true,
         });
         x += 30.0 + 3.0;
 
-        // Inputs row: System audio, Microphone, Camera, Cursor, Mouse highlighter.
         // It lives in a clipped viewport between the action group and the pinned Options/Close buttons.
         let inputs_start = x;
         let mut input_indices: Vec<usize> = Vec::new();
@@ -831,13 +810,7 @@ impl State {
             bar.push(BarCtl {
                 act: Act::Arrow(t),
                 rect: UiRect::new(x, btn_y, 30.0, BTN_H),
-                kind: BarKind::Arrow { label: match t {
-                    ToggleId::SystemAudio => "System audio options",
-                    ToggleId::Mic => "Microphone options",
-                    ToggleId::Camera => "Camera options",
-                    ToggleId::Highlighter => "Mouse highlighter options",
-                    _ => "Options",
-                } },
+                kind: BarKind::Arrow,
                 icon: &ic::CHEVRON_DOWN,
                 enabled: true,
                 scroll: true,
@@ -887,20 +860,17 @@ impl State {
         } else {
             None
         };
-        let mut x = w;
         let mut y = 3.0 + 40.0;
 
-        // Error message (between bar and panel).
         let mut error = None;
         if let Some((_id, msg)) = self.missing_source() {
             let spec = TextSpec::semi(13.0);
-            let (tw, th) = gfx.measure(msg, &spec, (w - 8.0).min(550.0));
+            let (_, th) = gfx.measure(msg, &spec, (w - 8.0).min(550.0));
             let er = UiRect::new(5.0, y + 6.0, (w - 10.0).min(550.0), th.max(18.0));
             error = Some((er, msg.to_string()));
             y = er.bottom() + 3.0;
         }
 
-        // Panel.
         let mut panel_rect = None;
         let mut title = None;
         let mut items = Vec::new();
@@ -919,7 +889,7 @@ impl State {
             };
             title = Some((UiRect::new(inner_x, title_y, inner_w - 34.0, 28.0), title_text.to_string()));
             let close_rect = UiRect::new(inner_x + inner_w - 28.0, title_y, 28.0, 28.0);
-            items.push(PItem { act: Some(Act::PanelClose), rect: close_rect, kind: PKind::IconBtn { icon: &ic::CLOSE, enabled: true } });
+            items.push(PItem { act: Some(Act::PanelClose), rect: close_rect, kind: PKind::IconBtn { icon: &ic::CLOSE, enabled: true, framed: false } });
             let content_y = title_y + 28.0 + 8.0;
             let content_h = self.build_panel(pk, inner_x, inner_w, content_y, &mut items);
             let panel_h = 13.0 + 28.0 + 8.0 + content_h + 12.0 + 1.0;
@@ -929,7 +899,6 @@ impl State {
             y += 3.0;
         }
         let h = y.max(46.0);
-        let _ = x;
         Layout { w, h, bar, error, panel_rect, title, items, bar_clip, input_max_scroll }
     }
 
@@ -937,22 +906,17 @@ impl State {
         items.push(PItem { act: None, rect, kind: PKind::Text { text: text.into(), spec, color } });
     }
 
-    fn build_tabs(&self, x: f32, w: f32, y: f32, labels: &[&str], selected: usize, act_base: usize, items: &mut Vec<PItem>) {
+    fn build_tabs(&self, x: f32, y: f32, labels: &[&str], selected: usize, act_base: usize, items: &mut Vec<PItem>) {
         let mut tx = x;
         let h = 36.0;
-        let mut tab_rects = Vec::new();
         for (i, label) in labels.iter().enumerate() {
             let spec = if i == selected { TextSpec::semi(14.0) } else { TextSpec::ui(14.0) };
             let tw = self.gfx.measure(label, &spec, 100000.0).0;
             let rw = (tw + 24.0).max(60.0);
             let r = UiRect::new(tx, y, rw, h);
             items.push(PItem { act: Some(Act::Tab(act_base + i)), rect: r, kind: PKind::Tab { label: label.to_string(), selected: i == selected } });
-            tab_rects.push(r);
             tx += rw;
         }
-        // Subtle bottom separator for the tab strip is drawn via a zero-act text item.
-        let _ = tab_rects;
-        let _ = w;
     }
 
     fn row_label(&self, items: &mut Vec<PItem>, x: f32, w: f32, y: f32, label: &str, control_w: f32) {
@@ -966,7 +930,6 @@ impl State {
         let text = self.num_text(field);
         let r = UiRect::new(x, y, w, 32.0);
         items.push(PItem { act: Some(Act::NumField(field)), rect: r, kind: PKind::Num { text, enabled } });
-        // Up/down spinner halves on the right (the Num control paints the glyphs).
         items.push(PItem { act: Some(Act::NumInc(field)), rect: UiRect::new(x + w - 28.0, y, 28.0, 16.0), kind: PKind::Text { text: String::new(), spec: TextSpec::ui(1.0), color: PColor::Muted } });
         items.push(PItem { act: Some(Act::NumDec(field)), rect: UiRect::new(x + w - 28.0, y + 16.0, 28.0, 16.0), kind: PKind::Text { text: String::new(), spec: TextSpec::ui(1.0), color: PColor::Muted } });
     }
@@ -1004,21 +967,10 @@ impl State {
                         .unwrap_or_else(|| "Unavailable microphone".to_string())
                 }
             }
-            ComboId::CamDevice => {
-                if self.cfg.camera_device.is_empty() {
-                    match &self.devices.default_camera {
-                        Some(n) => format!("First available camera ({n})"),
-                        None => "No cameras detected".to_string(),
-                    }
-                } else {
-                    self.devices.cameras.iter().find(|d| d.id == self.cfg.camera_device).map(|d| d.name.clone())
-                        .unwrap_or_else(|| "Camera unavailable".to_string())
-                }
-            }
-            ComboId::CamShape => ["Rectangle", "Circle"][self.cfg.camera_shape.min(1) as usize].to_string(),
-            ComboId::CamPos => ["Top left", "Top right", "Bottom left", "Bottom right"][self.cfg.camera_position.min(3) as usize].to_string(),
-            ComboId::CamRes => ["640 × 480", "1280 × 720", "1920 × 1080"][self.cfg.camera_resolution.min(2) as usize].to_string(),
-            ComboId::HlMode => ["Circle highlight", "Ripple"][self.cfg.hl_mode.min(1) as usize].to_string(),
+            ComboId::CamShape => CAM_SHAPES[(self.cfg.camera_shape as usize).min(CAM_SHAPES.len() - 1)].to_string(),
+            ComboId::CamPos => CAM_POSITIONS[(self.cfg.camera_position as usize).min(CAM_POSITIONS.len() - 1)].to_string(),
+            ComboId::CamRes => CAM_RESOLUTIONS[(self.cfg.camera_resolution as usize).min(CAM_RESOLUTIONS.len() - 1)].to_string(),
+            ComboId::HlMode => HL_MODES[(self.cfg.hl_mode as usize).min(HL_MODES.len() - 1)].to_string(),
         }
     }
 
@@ -1119,7 +1071,7 @@ impl State {
     }
 
     fn build_options(&self, x: f32, w: f32, y: f32, items: &mut Vec<PItem>) -> f32 {
-        self.build_tabs(x, w, y, &["Recording", "Bar"], self.options_tab, 0, items);
+        self.build_tabs(x, y, &["Recording", "Bar"], self.options_tab, 0, items);
         let body = y + 40.0;
         if self.options_tab == 0 {
             let mut cy = body;
@@ -1158,7 +1110,7 @@ impl State {
         items.push(PItem {
             act: Some(Act::Refresh),
             rect: UiRect::new(x + combo_w + 6.0, y, refresh_w, 36.0),
-            kind: PKind::IconBtn { icon: &ic::REFRESH, enabled: true },
+            kind: PKind::IconBtn { icon: &ic::REFRESH, enabled: true, framed: true },
         });
         let mut cy = y + 36.0 + 10.0;
         let (gain, sid) = if system { (self.cfg.system_audio_gain, SliderId::SystemGain) } else { (self.cfg.mic_gain, SliderId::MicGain) };
@@ -1171,14 +1123,14 @@ impl State {
         items.push(PItem {
             act: Some(Act::Slider(sid)),
             rect: UiRect::new(x, cy, w, 24.0),
-            kind: PKind::Slider { fraction: frac, enabled: true },
+            kind: PKind::Slider { fraction: frac },
         });
         cy += 24.0;
         (cy - y).max(1.0)
     }
 
     fn build_camera(&self, x: f32, w: f32, y: f32, items: &mut Vec<PItem>) -> f32 {
-        self.build_tabs(x, w, y, &["Overlay", "Capture"], self.cam_tab, 0, items);
+        self.build_tabs(x, y, &["Overlay", "Capture"], self.cam_tab, 0, items);
         let body = y + 40.0;
         let cw = 150.0;
         if self.cam_tab == 0 {
@@ -1222,7 +1174,6 @@ impl State {
         self.add_combo(items, x + w - cw, cy, cw, ComboId::HlMode, true);
         cy += 32.0 + 12.0;
         let ripple = self.cfg.hl_mode == 1;
-        // Primary / Secondary / Middle: enabled checkbox + color swatch row.
         for (idx, (label, check, color)) in [
             ("Primary button color:", CheckId::HlPrimary, self.cfg.hl_primary_color),
             ("Secondary button color:", CheckId::HlSecondary, self.cfg.hl_secondary_color),
@@ -1254,8 +1205,6 @@ impl State {
             }
         }
         if !ripple {
-            // Circle mode.
-            let r = UiRect::new(x, cy, w, 24.0);
             items.push(PItem { act: Some(Act::Swatch(3)), rect: UiRect::new(x + w - 180.0 + 6.0, cy, 60.0, 24.0), kind: PKind::Swatch { color: Color::argb(self.cfg.hl_always_color), enabled: true } });
             Self::add_text(items, UiRect::new(x, cy, w - 190.0, 24.0), "Always highlight color:", TextSpec::ui(13.0), PColor::Text);
             cy += 24.0 + 8.0;
@@ -1328,6 +1277,12 @@ impl State {
     // Actions
     // -----------------------------------------------------------------------
 
+    fn toggle_panel(&mut self, kind: PanelKind) {
+        self.panel = if self.panel == Some(kind) { None } else { Some(kind) };
+        self.focused_num = None;
+        self.refresh();
+    }
+
     fn execute(&mut self, act: Act) {
         match act {
             Act::Grip => {}
@@ -1348,11 +1303,7 @@ impl State {
                 self.focused_num = None;
                 self.refresh();
             }
-            Act::Options => {
-                self.panel = if self.panel == Some(PanelKind::Options) { None } else { Some(PanelKind::Options) };
-                self.focused_num = None;
-                self.refresh();
-            }
+            Act::Options => self.toggle_panel(PanelKind::Options),
             Act::Toggle(t) => {
                 let v = !self.toggle_value(t);
                 self.set_toggle(t, v);
@@ -1367,16 +1318,15 @@ impl State {
                             let ax = self.win_x + (r.x * self.scale).round() as i32;
                             let ay = self.win_y + (r.bottom() * self.scale).round() as i32;
                             let items = (1..=5).map(|s| {
-                                let label = match s { 1 => "1 second", 2 => "2 seconds", 3 => "3 seconds", 4 => "4 seconds", _ => "5 seconds" };
-                                (label.to_string(), (self.cfg.start_delay_secs - s as f32).abs() < 0.01)
+                                (delay_label(s as f32), (self.cfg.start_delay_secs - s as f32).abs() < 0.01)
                             }).collect();
                             self.popup = Some(PopupRequest { anchor: (ax, ay), min_w: 140.0, items, style: MenuStyle::Menu, then: PopupResult::StartDelay });
                         }
                     }
-                    ToggleId::SystemAudio => { self.panel = if self.panel == Some(PanelKind::AudioSys) { None } else { Some(PanelKind::AudioSys) }; self.focused_num = None; self.refresh(); }
-                    ToggleId::Mic => { self.panel = if self.panel == Some(PanelKind::AudioMic) { None } else { Some(PanelKind::AudioMic) }; self.focused_num = None; self.refresh(); }
-                    ToggleId::Camera => { self.panel = if self.panel == Some(PanelKind::Camera) { None } else { Some(PanelKind::Camera) }; self.focused_num = None; self.refresh(); }
-                    ToggleId::Highlighter => { self.panel = if self.panel == Some(PanelKind::Highlighter) { None } else { Some(PanelKind::Highlighter) }; self.focused_num = None; self.refresh(); }
+                    ToggleId::SystemAudio => self.toggle_panel(PanelKind::AudioSys),
+                    ToggleId::Mic => self.toggle_panel(PanelKind::AudioMic),
+                    ToggleId::Camera => self.toggle_panel(PanelKind::Camera),
+                    ToggleId::Highlighter => self.toggle_panel(PanelKind::Highlighter),
                     ToggleId::Cursor => {}
                 }
             }
@@ -1506,30 +1456,10 @@ impl State {
                 }
                 (v, MenuStyle::Dropdown)
             }
-            ComboId::CamDevice => {
-                let mut v = Vec::new();
-                let def_label = match &self.devices.default_camera {
-                    Some(n) => format!("First available camera ({n})"),
-                    None => "No cameras detected".to_string(),
-                };
-                v.push((def_label, self.cfg.camera_device.is_empty()));
-                for d in &self.devices.cameras {
-                    v.push((d.name.clone(), self.cfg.camera_device == d.id));
-                }
-                (v, MenuStyle::Dropdown)
-            }
-            ComboId::CamShape => (vec![("Rectangle".into(), self.cfg.camera_shape == 0), ("Circle".into(), self.cfg.camera_shape == 1)], MenuStyle::Dropdown),
-            ComboId::CamPos => (
-                ["Top left", "Top right", "Bottom left", "Bottom right"].iter().enumerate()
-                    .map(|(i, s)| (s.to_string(), self.cfg.camera_position as usize == i)).collect(),
-                MenuStyle::Dropdown,
-            ),
-            ComboId::CamRes => (
-                ["640 × 480", "1280 × 720", "1920 × 1080"].iter().enumerate()
-                    .map(|(i, s)| (s.to_string(), self.cfg.camera_resolution as usize == i)).collect(),
-                MenuStyle::Dropdown,
-            ),
-            ComboId::HlMode => (vec![("Circle highlight".into(), self.cfg.hl_mode == 0), ("Ripple".into(), self.cfg.hl_mode == 1)], MenuStyle::Dropdown),
+            ComboId::CamShape => (options(&CAM_SHAPES, self.cfg.camera_shape), MenuStyle::Dropdown),
+            ComboId::CamPos => (options(&CAM_POSITIONS, self.cfg.camera_position), MenuStyle::Dropdown),
+            ComboId::CamRes => (options(&CAM_RESOLUTIONS, self.cfg.camera_resolution), MenuStyle::Dropdown),
+            ComboId::HlMode => (options(&HL_MODES, self.cfg.hl_mode), MenuStyle::Dropdown),
         }
     }
 
@@ -1545,13 +1475,10 @@ impl State {
                 ComboId::MicDevice => {
                     self.cfg.mic_device = if index == 0 { String::new() } else { self.devices.mic.get(index - 1).map(|d| d.id.clone()).unwrap_or_default() };
                 }
-                ComboId::CamDevice => {
-                    self.cfg.camera_device = if index == 0 { String::new() } else { self.devices.cameras.get(index - 1).map(|d| d.id.clone()).unwrap_or_default() };
-                }
-                ComboId::CamShape => self.cfg.camera_shape = index.min(1) as u32,
-                ComboId::CamPos => self.cfg.camera_position = index.min(3) as u32,
-                ComboId::CamRes => self.cfg.camera_resolution = index.min(2) as u32,
-                ComboId::HlMode => self.cfg.hl_mode = index.min(1) as u32,
+                ComboId::CamShape => self.cfg.camera_shape = index.min(CAM_SHAPES.len() - 1) as u32,
+                ComboId::CamPos => self.cfg.camera_position = index.min(CAM_POSITIONS.len() - 1) as u32,
+                ComboId::CamRes => self.cfg.camera_resolution = index.min(CAM_RESOLUTIONS.len() - 1) as u32,
+                ComboId::HlMode => self.cfg.hl_mode = index.min(HL_MODES.len() - 1) as u32,
             },
         }
         self.refresh();
@@ -1646,9 +1573,6 @@ impl State {
         }
         if let Some(act) = self.pending.take() {
             self.execute(act);
-            if self.pending.is_none() && !self.done {
-                // execute() normally refreshed; nothing more to do here.
-            }
         }
     }
 
@@ -1656,7 +1580,7 @@ impl State {
     // Mouse input
     // -----------------------------------------------------------------------
 
-    fn on_mouse_move(&mut self, lp: LPARAM) {
+    fn on_mouse_move(&mut self, _lp: LPARAM) {
         unsafe {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1698,7 +1622,6 @@ impl State {
             self.tip_shown = None;
             self.paint();
         }
-        let _ = lp;
     }
 
     fn on_lbutton_down(&mut self, lp: LPARAM) {
@@ -1772,7 +1695,6 @@ impl State {
         let layout = self.build_layout();
         let act = Act::Slider(sid);
         if let Some(r) = layout.rect_of(act) {
-            // Thumb radius 10; track center travels from x+10 to right-10.
             let frac = ((x_dip - r.x - 10.0) / (r.w - 20.0).max(1.0)).clamp(0.0, 1.0);
             let val = (frac * 400.0 / 5.0).round() * 5.0 / 100.0;
             if sid == SliderId::SystemGain {
@@ -1812,7 +1734,7 @@ impl State {
         let cfg = &self.cfg;
         if let Some(layer) = self.layer.as_mut() {
             let res = layer.paint(gfx, w, h, scale, win_x, win_y, |p| {
-                paint_setup(p, &layout, cfg, palette, hover, pressed, self.focused_num.is_some());
+                paint_setup(p, &layout, cfg, palette, hover, pressed);
             });
             if let Err(e) = res {
                 log_line(format!("setupbar paint: {e}"));
@@ -1862,14 +1784,12 @@ fn border_one_side(p: &Paint, r: UiRect, radius: f32, left: bool, right: bool, c
     }
 }
 
-fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover: Option<Act>, pressed: Option<Act>, editing_num: bool) {
+fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover: Option<Act>, pressed: Option<Act>) {
     let w = layout.w;
     let h = layout.h;
-    // Card.
     p.fill_round_rect(UiRect::new(0.0, 0.0, w, h), 8.0, palette.bg_toolbar);
     p.stroke_round_rect(UiRect::new(0.5, 0.5, w - 1.0, h - 1.0), 7.5, palette.border, 1.0);
 
-    // Bar controls (inputs are clipped to their scroll viewport between pinned action/option groups).
     let mut clip_active = false;
     for ctl in &layout.bar {
         if ctl.scroll && layout.bar_clip.is_some() && !clip_active {
@@ -1888,7 +1808,7 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
             }
             BarKind::Record => {
                 let bg = if !ctl.enabled {
-                    blend(palette.bg_toolbar, palette.record_bg, 0.35)
+                    palette.bg_toolbar.mix(palette.record_bg, 0.35)
                 } else if is_pressed {
                     palette.record_pressed
                 } else if is_hover {
@@ -1896,9 +1816,8 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
                 } else {
                     palette.record_bg
                 };
-                let border = if !ctl.enabled { bg } else { bg };
                 p.fill_round_rect(ctl.rect, 4.0, bg);
-                p.stroke_round_rect(UiRect::new(ctl.rect.x + 0.5, ctl.rect.y + 0.5, ctl.rect.w - 1.0, ctl.rect.h - 1.0), 3.5, border, 1.0);
+                p.stroke_round_rect(UiRect::new(ctl.rect.x + 0.5, ctl.rect.y + 0.5, ctl.rect.w - 1.0, ctl.rect.h - 1.0), 3.5, bg, 1.0);
                 let fg = if ctl.enabled { Color::hex(0xFFFFFF) } else { Color::hex(0xFFFFFF).fade(0.35) };
                 let label = "Record";
                 if cfg.show_labels {
@@ -1926,7 +1845,7 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
                     (palette.control_bg, palette.control_border, palette.text)
                 };
                 let (fill, border_col, fg) = if !ctl.enabled {
-                    (blend(palette.bg_toolbar, fill, 0.35), blend(palette.bg_toolbar, border_col, 0.35), fg.fade(0.35))
+                    (palette.bg_toolbar.mix(fill, 0.35), palette.bg_toolbar.mix(border_col, 0.35), fg.fade(0.35))
                 } else {
                     (fill, border_col, fg)
                 };
@@ -1955,7 +1874,7 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
                     p.icon(ctl.icon, ctl.rect.x + (ctl.rect.w - 16.0) / 2.0, cy - 8.0, 16.0, icon_col_def, Some(fill));
                 }
             }
-            BarKind::Arrow { label: _ } => {
+            BarKind::Arrow => {
                 let (fill, border_col, fg) = if is_pressed {
                     (palette.control_bg, palette.control_border, palette.text)
                 } else if is_hover {
@@ -1963,7 +1882,7 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
                 } else {
                     (palette.control_bg, palette.control_border, palette.text)
                 };
-                let fill = if !ctl.enabled { blend(palette.bg_toolbar, fill, 0.35) } else { fill };
+                let fill = if !ctl.enabled { palette.bg_toolbar.mix(fill, 0.35) } else { fill };
                 fill_one_side(p, ctl.rect, 5.0, false, true, fill);
                 border_one_side(p, ctl.rect, 5.0, false, true, border_col, fill);
                 p.icon(ctl.icon, ctl.rect.x + (ctl.rect.w - 16.0) / 2.0, ctl.rect.y + (ctl.rect.h - 16.0) / 2.0, 16.0, fg, Some(fill));
@@ -2010,21 +1929,18 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
         p.pop_clip();
     }
 
-    // Error line.
     if let Some((r, msg)) = &layout.error {
         p.text(msg, *r, TextSpec::semi(13.0), palette.text);
     }
 
-    // Panel.
     if let Some(pr) = layout.panel_rect {
         p.fill_round_rect(pr, 6.0, palette.bg_panel);
         p.stroke_round_rect(UiRect::new(pr.x + 0.5, pr.y + 0.5, pr.w - 1.0, pr.h - 1.0), 5.5, palette.border, 1.0);
     }
     if let Some((title_rect, title)) = &layout.title {
-        p.text(title, *title_rect, TextSpec::semi(13.0).valign(VAlign::Center), palette.text);
+        p.text(title, *title_rect, TextSpec::semi(13.0), palette.text);
     }
 
-    // Panel items.
     for it in &layout.items {
         let is_hover = it.act.map(|a| hover == Some(a)).unwrap_or(false);
         let is_pressed = it.act.map(|a| pressed == Some(a)).unwrap_or(false);
@@ -2036,14 +1952,13 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
                 let c = match color {
                     PColor::Text => palette.text,
                     PColor::Muted => palette.text.fade(0.75),
-                    PColor::Accent => palette.accent_text,
                 };
                 p.text(text, it.rect, *spec, c);
             }
             PKind::Combo { text, enabled } => {
                 let r = it.rect;
                 let bg = if !enabled {
-                    blend(palette.bg_panel, palette.control_bg, 0.35)
+                    palette.bg_panel.mix(palette.control_bg, 0.35)
                 } else if is_hover {
                     palette.control_hover
                 } else {
@@ -2058,10 +1973,10 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
                 p.text(&t, UiRect::new(r.x + 10.0, r.y, r.w - 40.0, r.h), spec, fg);
                 p.icon(&ic::CHEVRON_DOWN, r.right() - 10.0 - 16.0, r.y + (r.h - 16.0) / 2.0, 16.0, fg, Some(bg));
             }
-            PKind::IconBtn { icon, enabled } => {
+            PKind::IconBtn { icon, enabled, framed } => {
                 let r = it.rect;
                 let bg = if !*enabled {
-                    blend(palette.bg_panel, palette.control_bg, 0.35)
+                    palette.bg_panel.mix(palette.control_bg, 0.35)
                 } else if is_pressed {
                     palette.control_bg
                 } else if is_hover {
@@ -2070,8 +1985,7 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
                     palette.control_bg
                 };
                 let fg = if *enabled { palette.text } else { palette.text.fade(0.35) };
-                // Panel close (transparent 28x28) vs standard ActionButton (border + radius 4 + 38 high).
-                if r.w <= 30.0 && r.h <= 30.0 {
+                if !*framed {
                     if is_hover || is_pressed {
                         p.fill_round_rect(r, 4.0, if is_pressed { palette.control_bg } else { palette.control_hover });
                     }
@@ -2082,7 +1996,7 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
                     p.icon(icon, r.x + (r.w - 16.0) / 2.0, r.y + (r.h - 16.0) / 2.0, 16.0, fg, Some(bg));
                 }
             }
-            PKind::Slider { fraction, .. } => {
+            PKind::Slider { fraction } => {
                 let r = it.rect;
                 let cy = r.y + 12.0;
                 let x0 = r.x + 10.0;
@@ -2102,7 +2016,7 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
             PKind::Num { text, enabled } => {
                 let r = it.rect;
                 let bg = if !*enabled {
-                    blend(palette.bg_panel, palette.control_bg, 0.35)
+                    palette.bg_panel.mix(palette.control_bg, 0.35)
                 } else {
                     palette.control_bg
                 };
@@ -2111,14 +2025,11 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
                 p.stroke_round_rect(UiRect::new(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0), 3.5, palette.control_border, 1.0);
                 let t = truncate(p.gfx, text, &TextSpec::ui(13.0), r.w - 40.0);
                 p.text(&t, UiRect::new(r.x + 10.0, r.y, r.w - 38.0, r.h), TextSpec::ui(13.0), fg);
-                // Spinner: divider + two chevrons.
                 p.fill_rect(UiRect::new(r.right() - 29.0, r.y + 1.0, 1.0, r.h - 2.0), palette.control_border);
                 let sc = if *enabled { palette.text.fade(0.75) } else { palette.text.fade(0.3) };
                 let cx = r.right() - 14.0;
                 let up_y = r.y + 10.0;
                 let dn_y = r.bottom() - 10.0;
-                p.icon(&ic::CHEVRON_DOWN, cx - 6.0, up_y - 8.0, 12.0, sc, Some(bg)); // rotated approximation: draw up as chevron flipped via lines
-                // Draw proper up/down chevrons with lines instead of reusing the rotated icon.
                 p.fill_rect(UiRect::new(cx - 14.0, up_y - 10.0, 24.0, 20.0), bg);
                 let up = ui_chevron_up(cx, up_y, 4.0);
                 for (x0, y0, x1, y1) in up {
@@ -2140,8 +2051,6 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
                     p.icon(&ic::CHECK, box_r.x + 2.5, box_r.y + 2.5, 15.0, if *enabled { palette.accent_fg } else { palette.accent_fg.fade(0.35) }, Some(box_col));
                 }
                 let spec = TextSpec::ui(13.0);
-                let (_, th) = p.gfx.measure(label, &spec, r.w - 28.0);
-                let _ = th;
                 p.text(label, UiRect::new(r.x + 28.0, r.y, (r.w - 28.0).max(10.0), r.h), spec, fg);
             }
             PKind::Tab { label, selected } => {
@@ -2158,28 +2067,19 @@ fn paint_setup(p: &Paint, layout: &Layout, cfg: &Config, palette: Palette, hover
             }
             PKind::Swatch { color, enabled } => {
                 let r = it.rect;
-                let fg = palette.text;
-                let _ = fg;
                 let sw_rect = UiRect::new(r.x + 2.0, r.y + (r.h - 20.0) / 2.0, 28.0, 20.0);
-                // Button background (standard 36-high button look, transparent? ShareX uses default Button styled 40px; here a compact swatch button).
                 let a = if *enabled { 1.0 } else { 0.35 };
                 let bg = Color::argb(0xFF2E2E2E).fade(a);
                 p.fill_round_rect(r, 4.0, bg);
                 p.stroke_round_rect(UiRect::new(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0), 3.5, palette.control_border.fade(a), 1.0);
-                // Checker for transparency behind the swatch.
                 if color.a < 0.999 {
                     p.fill_rect(sw_rect, Color::hex(0x808080));
                 }
                 p.fill_rect(sw_rect, color.fade(a));
                 p.stroke_rect(UiRect::new(sw_rect.x + 0.5, sw_rect.y + 0.5, sw_rect.w - 1.0, sw_rect.h - 1.0), Color::hex(0x808080), 1.0);
             }
-            PKind::Help { text } => {
-                p.text(text, it.rect, TextSpec::ui(12.0), palette.text.fade(0.6));
-            }
         }
     }
-    let _ = editing_num;
-    let _ = h;
 }
 
 fn ui_chevron_up(cx: f32, cy: f32, s: f32) -> [(f32, f32, f32, f32); 2] {
@@ -2189,21 +2089,11 @@ fn ui_chevron_down(cx: f32, cy: f32, s: f32) -> [(f32, f32, f32, f32); 2] {
     [(cx - s, cy - s / 2.0, cx, cy + s / 2.0), (cx, cy + s / 2.0, cx + s, cy - s / 2.0)]
 }
 
-fn blend(a: Color, b: Color, t: f32) -> Color {
-    Color::rgba(
-        a.r + (b.r - a.r) * t,
-        a.g + (b.g - a.g) * t,
-        a.b + (b.b - a.b) * t,
-        a.a + (b.a - a.a) * t,
-    )
-}
-
 fn paint_camera_preview(p: &Paint, r: UiRect, cfg: &Config, palette: Palette) {
     // Dark preview area (resembles CameraLayoutPreview's recording-region backdrop).
     let bg = if palette.dark { Color::hex(0x1A1A1A) } else { Color::hex(0xE8E8EA) };
     p.fill_round_rect(r, 6.0, bg);
     p.stroke_round_rect(UiRect::new(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0), 5.5, palette.separator, 1.0);
-    // Region mock: 16:9 inside the preview, with 10px padding.
     let max_w = (r.w - 20.0).max(10.0);
     let max_h = (r.h - 20.0).max(10.0);
     let region_w = (max_h * 16.0 / 9.0).min(max_w);
@@ -2214,7 +2104,6 @@ fn paint_camera_preview(p: &Paint, r: UiRect, cfg: &Config, palette: Palette) {
     p.fill_rect(region, if palette.dark { Color::hex(0x2B2B2B) } else { Color::hex(0xD2D2D6) });
     p.stroke_rect(UiRect::new(region.x + 0.5, region.y + 0.5, region.w - 1.0, region.h - 1.0), palette.separator, 1.0);
 
-    // Camera overlay box (design region 1920x1080; margin pixels scaled by region width).
     let margin = cfg.camera_margin as f32 * region.w / 1920.0;
     let cam_w = (region.w * cfg.camera_width_percent as f32 / 100.0).max(8.0);
     let circle = cfg.camera_shape == 1;

@@ -13,7 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture::Rect;
 use crate::gfx::{Color, Gfx, Layer, Paint};
-use crate::{log_line, Config};
+use crate::config::Config;
+use crate::log::log_line;
 
 const WM_HL_STOP: u32 = WM_APP + 30;
 
@@ -61,15 +62,6 @@ unsafe extern "system" fn hl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
-}
-
-#[derive(Clone, Copy)]
-struct BtnState {
-    down: bool,
-    press_time: Option<Instant>,
-    release_time: Option<Instant>,
-    x: f32,
-    y: f32,
 }
 
 struct Click {
@@ -137,47 +129,32 @@ fn hl_worker(cfg: Config, region: Rect, stop: Arc<AtomicBool>, tx: std::sync::mp
         let mut msg = MSG::default();
         let mut clicks: Vec<Click> = Vec::new();
         let buttons: [(usize, u16); 3] = [(0, VK_LBUTTON.0), (1, VK_RBUTTON.0), (2, VK_MBUTTON.0)];
-        let mut states = [BtnState { down: false, press_time: None, release_time: None, x: 0.0, y: 0.0 }; 3];
+        let mut states = [false; 3];
         let mut last_painted_visible = true;
         while !stop.load(Ordering::Relaxed) {
-            unsafe {
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    if msg.message == WM_HL_STOP {
-                        break;
-                    }
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_HL_STOP {
+                    break;
                 }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
             let (cx, cy) = crate::ui::cursor_pos();
             let ix = (cx - region.x) as f32;
             let iy = (cy - region.y) as f32;
             let now = Instant::now();
             for (i, (_, vk)) in buttons.iter().enumerate() {
-                let down = (unsafe { GetAsyncKeyState(*vk as i32) } as u16 & 0x8000) != 0;
-                let st = &mut states[i];
-                let was = st.down;
-                st.down = down;
-                st.x = ix;
-                st.y = iy;
+                let down = (GetAsyncKeyState(*vk as i32) as u16 & 0x8000) != 0;
+                let was = states[i];
+                states[i] = down;
                 if down && !was {
-                    st.press_time = Some(now);
-                    st.release_time = None;
-                    let enabled = match i {
-                        0 => cfg.hl_primary,
-                        1 => cfg.hl_secondary,
-                        _ => cfg.hl_middle,
-                    };
+                    let (enabled, _, _) = button_config(&cfg, i);
                     if enabled && ix >= 0.0 && iy >= 0.0 && ix < region.w as f32 && iy < region.h as f32 {
                         clicks.push(Click { btn: i, x: ix, y: iy, start: now, released: false });
                     }
                 } else if !down && was {
-                    st.release_time = Some(now);
-                    for c in clicks.iter_mut().rev() {
-                        if c.btn == i && !c.released {
-                            c.released = true;
-                            break;
-                        }
+                    if let Some(c) = clicks.iter_mut().rev().find(|c| c.btn == i && !c.released) {
+                        c.released = true;
                     }
                 }
                 if cfg.hl_follow_cursor && down {
@@ -187,7 +164,6 @@ fn hl_worker(cfg: Config, region: Rect, stop: Arc<AtomicBool>, tx: std::sync::mp
                     }
                 }
             }
-            // Expire old clicks.
             clicks.retain(|c| {
                 let elapsed = c.start.elapsed().as_millis() as u32;
                 if cfg.hl_mode == 0 {
@@ -202,11 +178,11 @@ fn hl_worker(cfg: Config, region: Rect, stop: Arc<AtomicBool>, tx: std::sync::mp
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
-            let clicks_snap: Vec<(usize, f32, f32, f32, bool)> = clicks.iter().map(|c| (c.btn, c.x, c.y, c.start.elapsed().as_secs_f32(), c.released)).collect();
+            let clicks_snap: Vec<(usize, f32, f32, f32)> = clicks.iter().map(|c| (c.btn, c.x, c.y, c.start.elapsed().as_secs_f32())).collect();
             // paint_highlights converts physical pixels to DIPs (ix/scale) itself.
             let cursor_dip = (ix, iy);
             let res = layer.paint(&gfx, w_dip, h_dip, scale, region.x, region.y, |p| {
-                paint_highlights(p, &cfg, scale, w_dip, h_dip, cursor_dip, &clicks_snap);
+                paint_highlights(p, &cfg, scale, cursor_dip, &clicks_snap);
             });
             if res.is_err() {
                 log_line("highlighter: paint failed");
@@ -218,11 +194,17 @@ fn hl_worker(cfg: Config, region: Rect, stop: Arc<AtomicBool>, tx: std::sync::mp
     }
 }
 
-fn paint_highlights(p: &Paint, cfg: &Config, scale: f32, w: f32, h: f32, cursor: (f32, f32), clicks: &[(usize, f32, f32, f32, bool)]) {
-    let _ = (w, h);
+fn button_config(cfg: &Config, btn: usize) -> (bool, u32, bool) {
+    match btn {
+        0 => (cfg.hl_primary, cfg.hl_primary_color, cfg.hl_primary_cross),
+        1 => (cfg.hl_secondary, cfg.hl_secondary_color, cfg.hl_secondary_cross),
+        _ => (cfg.hl_middle, cfg.hl_middle_color, cfg.hl_middle_cross),
+    }
+}
+
+fn paint_highlights(p: &Paint, cfg: &Config, scale: f32, cursor: (f32, f32), clicks: &[(usize, f32, f32, f32)]) {
     let radius = cfg.hl_radius as f32;
     if cfg.hl_mode == 0 {
-        // Persistent always-highlight.
         let c = Color::argb(cfg.hl_always_color);
         if c.a > 0.0 {
             let x = cursor.0 / scale;
@@ -230,8 +212,9 @@ fn paint_highlights(p: &Paint, cfg: &Config, scale: f32, w: f32, h: f32, cursor:
             p.fill_ellipse(x, y, radius, radius, Color::rgba(c.r, c.g, c.b, c.a * 0.55));
             p.stroke_ellipse(x, y, radius, radius, Color::rgba(c.r, c.g, c.b, c.a), 2.0);
         }
-        for (btn, bx, by, elapsed_ms, _rel) in clicks {
-            let col = Color::argb(match btn { 0 => cfg.hl_primary_color, 1 => cfg.hl_secondary_color, _ => cfg.hl_middle_color });
+        for (btn, bx, by, elapsed_ms) in clicks {
+            let (_, color, _) = button_config(cfg, *btn);
+            let col = Color::argb(color);
             let elapsed = *elapsed_ms * 1000.0;
             let delay = cfg.hl_fade_delay as f32;
             let dur = cfg.hl_fade_duration.max(1) as f32;
@@ -246,9 +229,9 @@ fn paint_highlights(p: &Paint, cfg: &Config, scale: f32, w: f32, h: f32, cursor:
             p.stroke_ellipse(x, y, radius, radius, Color::rgba(col.r, col.g, col.b, a), 2.0);
         }
     } else {
-        // Ripple mode.
-        for (btn, bx, by, elapsed_ms, rel) in clicks {
-            let col = Color::argb(match btn { 0 => cfg.hl_primary_color, 1 => cfg.hl_secondary_color, _ => cfg.hl_middle_color });
+        for (btn, bx, by, elapsed_ms) in clicks {
+            let (_, color, cross) = button_config(cfg, *btn);
+            let col = Color::argb(color);
             let dur = cfg.hl_ripple_duration.max(1) as f32;
             let progress = (*elapsed_ms * 1000.0 / dur).clamp(0.0, 1.0);
             let r = cfg.hl_ripple_size as f32 * (0.25 + 0.75 * progress);
@@ -257,9 +240,7 @@ fn paint_highlights(p: &Paint, cfg: &Config, scale: f32, w: f32, h: f32, cursor:
             let y = *by / scale;
             let c = Color::rgba(col.r, col.g, col.b, alpha.clamp(0.0, 1.0));
             p.stroke_ellipse(x, y, r, r, c, 2.5);
-            let cross = match btn { 0 => cfg.hl_primary_cross, 1 => cfg.hl_secondary_cross, _ => cfg.hl_middle_cross };
             if cross {
-                let _ = rel;
                 let a = alpha.clamp(0.0, 1.0);
                 let l = 14.0f32.max(r * 0.6) * (1.0 - progress * 0.5);
                 let cc = Color::rgba(col.r, col.g, col.b, a);

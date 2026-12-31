@@ -12,18 +12,12 @@ use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::*;
 
-use crate::{log_line, MediaMsg};
+use crate::log::log_line;
+use crate::media::MediaMsg;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub const MIX_RATE: u32 = 48_000;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AudioSource {
-    None,
-    System,
-    Mic,
-}
 
 #[derive(Clone, Debug)]
 pub struct AudioConfig {
@@ -167,7 +161,7 @@ impl SourceClient {
             let _ = unsafe { self.capture.ReleaseBuffer(frames) };
             if frames > 0 {
                 got = true;
-                resampler.push(&input, self.rate, &mut out);
+                resampler.push(&input, &mut out);
             }
         }
         if got { Some(out) } else { None }
@@ -225,10 +219,7 @@ impl Resampler {
     fn new(src_rate: u32) -> Self {
         Self { pending: Vec::with_capacity(4096), pos: 0.0, ratio: src_rate as f64 / MIX_RATE as f64 }
     }
-    fn push(&mut self, input: &[(f32, f32)], src_rate: u32, out: &mut Vec<f32>) {
-        if (self.ratio - src_rate as f64 / MIX_RATE as f64).abs() > 1e-9 {
-            self.ratio = src_rate as f64 / MIX_RATE as f64;
-        }
+    fn push(&mut self, input: &[(f32, f32)], out: &mut Vec<f32>) {
         self.pending.extend_from_slice(input);
         if self.pending.len() < 2 {
             return;

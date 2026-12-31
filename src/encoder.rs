@@ -1,3 +1,4 @@
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Media::MediaFoundation::*;
@@ -54,7 +55,6 @@ impl Encoder {
                 Some(&attrs),
             )?;
 
-            // H.264 video output.
             let out = MFCreateMediaType()?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
@@ -76,7 +76,6 @@ impl Encoder {
             set_ratio(&input, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
             writer.SetInputMediaType(video_stream, &input, None::<&IMFAttributes>)?;
 
-            // Optional AAC audio output.
             let mut audio_stream = None;
             if let Some(rate) = audio_rate {
                 let aout = MFCreateMediaType()?;
@@ -158,12 +157,3 @@ fn write_sample(writer: &IMFSinkWriter, stream: u32, data: &[u8], pts: i64, dur:
     Ok(())
 }
 
-trait OsStrEncodeWide {
-    fn encode_wide(&self) -> std::os::windows::ffi::EncodeWide<'_>;
-}
-
-impl OsStrEncodeWide for std::ffi::OsStr {
-    fn encode_wide(&self) -> std::os::windows::ffi::EncodeWide<'_> {
-        std::os::windows::ffi::OsStrExt::encode_wide(self)
-    }
-}

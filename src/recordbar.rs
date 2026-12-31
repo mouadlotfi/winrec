@@ -14,30 +14,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::capture::Rect;
 use crate::gfx::{Color, Gfx, HwndSurface, Paint, UiRect};
 use crate::icons_gen as ic;
+use crate::ipc::EventHandles;
 use crate::theme::Palette;
 use crate::tip::Tooltip;
-use crate::{capture, log_line, unique_output_path, Config, Recorder};
-
-#[derive(Clone, Copy)]
-pub struct EventHandles {
-    pub stop: HANDLE,
-    pub toggle: HANDLE,
-    pub abort: HANDLE,
-    pub pause: HANDLE,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct RecordOptions {
-    pub show_timer: bool,
-    pub show_labels: bool,
-    pub ask_confirm_abort: bool,
-    /// 0.0 = no start delay.
-    pub start_delay_secs: f32,
-    /// Some(secs) = fixed duration countdown and automatic stop.
-    pub fixed_duration_secs: Option<f32>,
-    pub dark: bool,
-    pub debug_ui_capture: bool,
-}
+use crate::ui::WM_MOUSE_LEAVE;
+use crate::config::Config;
+use crate::log::log_line;
+use crate::paths::unique_output_path;
+use crate::{capture, Recorder};
 
 #[derive(Debug)]
 pub enum RecOutcome {
@@ -46,8 +30,6 @@ pub enum RecOutcome {
     Failed(String),
 }
 
-const WM_USER_PAINT: u32 = 0x0400;
-const WM_MOUSE_LEAVE: u32 = 0x02A3;
 const CLASS_BAR: PCWSTR = windows::core::w!("WinRecRecordBarV3");
 const CLASS_BORDER: PCWSTR = windows::core::w!("WinRecBorderV3");
 static CLASSES_READY: AtomicBool = AtomicBool::new(false);
@@ -90,15 +72,6 @@ enum Action {
     CancelConfirm,
 }
 
-fn blend(a: Color, b: Color, t: f32) -> Color {
-    Color::rgba(
-        a.r + (b.r - a.r) * t,
-        a.g + (b.g - a.g) * t,
-        a.b + (b.b - a.b) * t,
-        a.a + (b.a - a.a) * t,
-    )
-}
-
 fn format_centis_time(secs: f32) -> String {
     let centis = (secs.max(0.0) * 100.0) as u64;
     let mins = (centis / 6000) % 60;
@@ -107,16 +80,10 @@ fn format_centis_time(secs: f32) -> String {
     format!("{mins:02}:{s:02}:{f:02}")
 }
 
-pub fn run(
-    cfg: Config,
-    region: Rect,
-    opts: RecordOptions,
-    events: EventHandles,
-) -> RecOutcome {
-    // Make sure the output directory exists and reserve the output name for this take.
+pub fn run(cfg: Config, region: Rect, events: EventHandles) -> RecOutcome {
     let _ = std::fs::create_dir_all(&cfg.output_dir);
     let out_path = unique_output_path(&cfg.output_dir);
-    let palette = if opts.dark { crate::theme::dark() } else { crate::theme::light() };
+    let palette = if cfg.dark_theme { crate::theme::dark() } else { crate::theme::light() };
 
     let gfx = match Gfx::new() {
         Ok(g) => g,
@@ -136,7 +103,6 @@ pub fn run(
         border_x: 0,
         border_y: 0,
         bar_w_dip: FULL_W,
-        opts,
         palette,
         status: Status::Waiting,
         confirm: false,
@@ -218,13 +184,11 @@ pub fn run(
         state.paint(); // also positions/shows the windows and sets their regions
         crate::ui::focus_window(hwnd);
         // Non-layered windows accept WDA_EXCLUDEFROMCAPTURE on Windows 10 (layered windows get ERROR_NOT_ENOUGH_MEMORY).
-        if !state.opts.debug_ui_capture {
-            crate::ui::exclude_from_capture(hwnd, true);
-            crate::ui::exclude_from_capture(border_hwnd, true);
-        }
+        crate::ui::exclude_from_capture(hwnd, true);
+        crate::ui::exclude_from_capture(border_hwnd, true);
         state.paint();
-        if state.opts.start_delay_secs > 0.0 {
-            state.countdown = Some((Instant::now(), state.opts.start_delay_secs));
+        if state.start_delay() > 0.0 {
+            state.countdown = Some((Instant::now(), state.start_delay()));
             state.status = Status::Waiting;
         } else {
             state.begin_recording();
@@ -232,7 +196,6 @@ pub fn run(
         state.paint();
     }
 
-    // Modal message + tick loop.
     let mut msg = MSG::default();
     loop {
         unsafe {
@@ -417,7 +380,6 @@ struct State {
     border_x: i32,
     border_y: i32,
     bar_w_dip: f32,
-    opts: RecordOptions,
     palette: Palette,
     status: Status,
     confirm: bool,
@@ -446,13 +408,21 @@ struct State {
 }
 
 impl State {
+    fn start_delay(&self) -> f32 {
+        if self.cfg.start_delay_enabled { self.cfg.start_delay_secs } else { 0.0 }
+    }
+
+    fn fixed_duration(&self) -> Option<f32> {
+        if self.cfg.fixed_duration_enabled { Some(self.cfg.fixed_duration_secs) } else { None }
+    }
+
     fn bar_width(&self) -> f32 {
         if self.confirm {
             return FULL_W;
         }
         FULL_W - TIMER_WIDTH
-            + if self.opts.show_timer { TIMER_WIDTH } else { 0.0 }
-            - if self.opts.show_labels { 0.0 } else { (BTN_W_LABEL - BTN_W_COMPACT) * 4.0 }
+            + if self.cfg.show_timer { TIMER_WIDTH } else { 0.0 }
+            - if self.cfg.show_labels { 0.0 } else { (BTN_W_LABEL - BTN_W_COMPACT) * 4.0 }
     }
 
     fn layout(&mut self) {
@@ -497,7 +467,7 @@ impl State {
 
     fn button_layout(&self) -> Vec<(Btn, UiRect)> {
         let inner_h = BAR_H - 2.0;
-        let bw = if self.opts.show_labels { BTN_W_LABEL } else { BTN_W_COMPACT };
+        let bw = if self.cfg.show_labels { BTN_W_LABEL } else { BTN_W_COMPACT };
         let mut out = Vec::with_capacity(6);
         if self.confirm {
             let w = self.bar_width();
@@ -508,7 +478,7 @@ impl State {
             out.push((Btn::ConfirmAbort, confirm));
             return out;
         }
-        let mut x = 1.0 + if self.opts.show_timer { TIMER_WIDTH } else { 0.0 };
+        let mut x = 1.0 + if self.cfg.show_timer { TIMER_WIDTH } else { 0.0 };
         for b in [Btn::Start, Btn::Pause, Btn::Restart, Btn::Abort] {
             out.push((b, UiRect::new(x, 1.0, bw, inner_h)));
             x += bw + 1.0;
@@ -526,18 +496,16 @@ impl State {
     }
 
     fn timer_hover(&self, x: f32, y: f32) -> bool {
-        self.opts.show_timer
+        self.cfg.show_timer
             && !self.confirm
             && UiRect::new(1.0, 1.0, TIMER_WIDTH, BAR_H - 2.0).contains(x, y)
     }
 
     fn button_enabled(&self, b: Btn) -> bool {
         match b {
-            Btn::Cancel | Btn::ConfirmAbort => true,
-            Btn::Abort => true,
-            Btn::Start => true,
             Btn::Pause => !matches!(self.status, Status::Working),
             Btn::Restart => matches!(self.status, Status::Recording | Status::Paused),
+            _ => true,
         }
     }
 
@@ -546,10 +514,6 @@ impl State {
             Status::Recording => Color::hex(0xFF0000),
             _ => Color::hex(0xDAA520),
         }
-    }
-
-    fn text_color(&self) -> Color {
-        self.palette.text
     }
 
     fn effective_elapsed(&self) -> Duration {
@@ -573,7 +537,7 @@ impl State {
             Status::Working => "00:00:00".to_string(),
             Status::Recording | Status::Paused => {
                 let elapsed = self.effective_elapsed().as_secs_f32();
-                match self.opts.fixed_duration_secs {
+                match self.fixed_duration() {
                     Some(d) => format_centis_time((d - elapsed).max(0.0)),
                     None => format_centis_time(elapsed),
                 }
@@ -581,7 +545,7 @@ impl State {
         }
     }
 
-    fn on_mouse_move(&mut self, lp: LPARAM) {
+    fn on_mouse_move(&mut self, _lp: LPARAM) {
         unsafe {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -593,7 +557,6 @@ impl State {
         }
         let (cx, cy) = crate::ui::cursor_pos();
         if self.dragging && (self.pressed.is_none()) {
-            // Dragging the timer segment moves the bar and the recording region (only while waiting).
             let dx = cx - self.drag_pointer.0;
             let dy = cy - self.drag_pointer.1;
             let vs = capture::virtual_screen_rect();
@@ -666,35 +629,20 @@ impl State {
         let up = self.hit_button(x, y);
         if down.is_some() && down == up {
             if let Some(btn) = up {
-                self.action = match btn {
-                    Btn::Start | Btn::Pause => match self.status {
-                        Status::Waiting => Action::StartNow,
-                        Status::Recording => Action::StopSave,
-                        Status::Paused => Action::StopSave,
-                        Status::Working => Action::Abort,
-                    },
-                    Btn::Restart => Action::Restart,
-                    Btn::Abort => {
-                        if self.opts.ask_confirm_abort {
-                            Action::Abort // handled with confirmation below
-                        } else {
-                            Action::Abort
-                        }
-                    }
-                    Btn::Cancel => Action::CancelConfirm,
-                    Btn::ConfirmAbort => Action::ConfirmAbort,
+                self.action = match (btn, self.status) {
+                    (Btn::Start | Btn::Pause, Status::Waiting) => Action::StartNow,
+                    (Btn::Start, Status::Recording | Status::Paused) => Action::StopSave,
+                    (Btn::Pause, Status::Recording | Status::Paused) => Action::PauseToggle,
+                    (Btn::Start | Btn::Pause, Status::Working) => Action::Abort,
+                    (Btn::Restart, _) => Action::Restart,
+                    (Btn::Abort, _) => Action::Abort,
+                    (Btn::Cancel, _) => Action::CancelConfirm,
+                    (Btn::ConfirmAbort, _) => Action::ConfirmAbort,
                 };
-                if btn == Btn::Abort && self.opts.ask_confirm_abort && !self.confirm {
-                    // Show inline confirmation instead of aborting immediately.
+                if btn == Btn::Abort && self.cfg.ask_confirm_abort && !self.confirm {
                     self.action = Action::None;
                     self.confirm = true;
                     self.layout();
-                } else if btn == Btn::Pause && self.status == Status::Recording {
-                    self.action = Action::PauseToggle;
-                } else if btn == Btn::Pause && self.status == Status::Paused {
-                    self.action = Action::PauseToggle;
-                } else if btn == Btn::Pause && self.status == Status::Waiting {
-                    self.action = Action::StartNow;
                 }
             }
         }
@@ -706,7 +654,6 @@ impl State {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        // External IPC events (checked every tick so actions are responsive).
         unsafe {
             if WaitForSingleObject(self.events.abort, 0) == WAIT_OBJECT_0 {
                 let _ = ResetEvent(self.events.abort);
@@ -752,7 +699,7 @@ impl State {
             }
             Action::Abort => {
                 self.action = Action::None;
-                if self.opts.ask_confirm_abort && !self.confirm {
+                if self.cfg.ask_confirm_abort && !self.confirm {
                     self.confirm = true;
                     self.layout();
                     self.paint();
@@ -782,7 +729,6 @@ impl State {
             }
         }
 
-        // Countdown → begin recording.
         if self.status == Status::Waiting {
             if let Some((started, total)) = self.countdown {
                 if started.elapsed().as_secs_f32() >= total {
@@ -792,7 +738,6 @@ impl State {
             }
         }
 
-        // Working → Recording once the worker has initialized capture and started its clock.
         if self.status == Status::Working {
             let started = self
                 .rec
@@ -807,7 +752,6 @@ impl State {
             }
         }
 
-        // Worker exited unexpectedly (capture/writer failure).
         if matches!(self.status, Status::Working | Status::Recording | Status::Paused)
             && self.rec.as_ref().map(|r| r.is_finished()).unwrap_or(false)
         {
@@ -820,9 +764,8 @@ impl State {
             return;
         }
 
-        // Fixed duration reached.
         if self.status == Status::Recording {
-            if let Some(d) = self.opts.fixed_duration_secs {
+            if let Some(d) = self.fixed_duration() {
                 if self.effective_elapsed().as_secs_f32() >= d {
                     self.do_stop();
                     return;
@@ -831,7 +774,7 @@ impl State {
         }
 
         // Tooltips for compact (icon-only) buttons, shown after a short hover dwell.
-        if self.tip_shown == false && self.status == Status::Waiting && !self.opts.show_labels && !self.confirm && self.pressed.is_none() {
+        if self.tip_shown == false && self.status == Status::Waiting && !self.cfg.show_labels && !self.confirm && self.pressed.is_none() {
             if let Some(b) = self.tip_btn {
                 if self.hover == Some(b) && self.tip_since.elapsed() >= Duration::from_millis(450) {
                     let text = match b {
@@ -844,7 +787,7 @@ impl State {
                     if !text.is_empty() {
                         if let Some(t) = self.tip.as_mut() {
                             let (cx, cy) = crate::ui::cursor_pos();
-                            t.show(&self.gfx, text, (cx, cy), self.scale, self.opts.dark);
+                            t.show(&self.gfx, text, (cx, cy), self.scale, self.cfg.dark_theme);
                             self.tip_shown = true;
                         }
                     }
@@ -881,11 +824,8 @@ impl State {
         self.paused_at = None;
         self.paused_total = Duration::ZERO;
         self.layout();
-        let mut cfg = self.cfg.clone();
-        cfg.fps = self.cfg.fps;
-        // Reserve output again (previous discarded take may have removed the file; name stays free).
-        let _ = std::fs::create_dir_all(&cfg.output_dir);
-        match Recorder::spawn(&cfg, self.region, self.out_path.clone(), None) {
+        let _ = std::fs::create_dir_all(&self.cfg.output_dir);
+        match Recorder::spawn(&self.cfg, self.region, self.out_path.clone(), None) {
             Ok(rec) => self.rec = Some(rec),
             Err(e) => {
                 log_line(format!("record: spawn failed: {e}"));
@@ -931,8 +871,8 @@ impl State {
         self.confirm = false;
         self.status = Status::Waiting;
         self.tip_shown = false;
-        if self.opts.start_delay_secs > 0.0 {
-            self.countdown = Some((Instant::now(), self.opts.start_delay_secs));
+        if self.start_delay() > 0.0 {
+            self.countdown = Some((Instant::now(), self.start_delay()));
             self.layout();
             self.paint();
         } else {
@@ -956,7 +896,6 @@ impl State {
                 Err(e) => self.result = RecOutcome::Failed(e.to_string()),
             }
         } else {
-            // Nothing was recorded yet.
             let _ = std::fs::remove_file(&self.out_path);
             self.result = RecOutcome::Aborted;
         }
@@ -993,8 +932,8 @@ impl State {
         let scale = self.scale;
         let palette = self.palette;
         let accent = self.accent();
-        let palette_clone = palette;
-        let opts = self.opts;
+        let show_timer = self.cfg.show_timer;
+        let show_labels = self.cfg.show_labels;
         let status = self.status;
         let confirm = self.confirm;
         let hover = self.hover;
@@ -1007,55 +946,43 @@ impl State {
         let w_draw_dip = w_px as f32 / scale;
         let h_draw_dip = h_px as f32 / scale;
 
-        let enabled_start = true;
-        let enabled_pause = !matches!(status, Status::Working);
-        let enabled_restart = matches!(status, Status::Recording | Status::Paused);
-
-        // State-dependent labels/icons.
-        let mut btn_models: Vec<(Btn, UiRect, String, &'static crate::gfx::IconDef, bool, Color, Color, bool)> = Vec::new();
+        let mut btn_models: Vec<(Btn, UiRect, String, &'static crate::gfx::IconDef, bool, Color, Color)> = Vec::new();
         for (b, r) in &buttons {
-            let enabled = match b {
-                Btn::Start | Btn::Cancel | Btn::ConfirmAbort | Btn::Abort => enabled_start,
-                Btn::Pause => enabled_pause,
-                Btn::Restart => enabled_restart,
-            };
-            let (label, icon, special_bg) = match b {
+            let enabled = self.button_enabled(*b);
+            let (label, icon) = match b {
                 Btn::Start => {
                     let (l, i) = match status {
                         Status::Recording | Status::Paused | Status::Working => ("Stop", &ic::STOP),
                         Status::Waiting => ("Start", &ic::CIRCLE_PLAY),
                     };
-                    (l.to_string(), i, false)
+                    (l.to_string(), i)
                 }
                 Btn::Pause => match status {
-                    Status::Recording => ("Pause".to_string(), &ic::PAUSE, false),
-                    _ => ("Resume".to_string(), &ic::PLAY, false),
+                    Status::Recording => ("Pause".to_string(), &ic::PAUSE),
+                    _ => ("Resume".to_string(), &ic::PLAY),
                 },
-                Btn::Restart => ("Restart".to_string(), &ic::RESET, false),
-                Btn::Abort => ("Abort".to_string(), &ic::CLOSE, false),
-                Btn::Cancel => ("Cancel".to_string(), &ic::CLOSE, false),
-                Btn::ConfirmAbort => ("Abort".to_string(), &ic::CLOSE, false),
+                Btn::Restart => ("Restart".to_string(), &ic::RESET),
+                Btn::Abort => ("Abort".to_string(), &ic::CLOSE),
+                Btn::Cancel => ("Cancel".to_string(), &ic::CLOSE),
+                Btn::ConfirmAbort => ("Abort".to_string(), &ic::CLOSE),
             };
             let is_hover = hover == Some(*b) && enabled;
             let is_pressed = pressed == Some(*b) && enabled;
             let bg = if !enabled {
-                blend(palette.bg_toolbar, palette.control_bg, 0.35)
+                palette.bg_toolbar.mix(palette.control_bg, 0.35)
             } else if is_hover && !is_pressed {
                 palette.control_hover
             } else {
                 palette.control_bg
             };
             let fg = if enabled { palette.text } else { palette.text.fade(0.35) };
-            let icon_col = if enabled { palette.accent_icon } else { palette.accent_icon.fade(0.35) };
-            btn_models.push((*b, *r, label, icon, enabled, bg, fg, special_bg));
-            let _ = icon_col;
+            btn_models.push((*b, *r, label, icon, enabled, bg, fg));
         }
 
         self.sync_geometry();
         let gfx = &self.gfx;
         if let Some(surf) = self.bar_surface.as_ref() {
             surf.paint(gfx, palette.bg_toolbar, |p| {
-                // Card background + 1px border, corner radius 8 (corners are clipped by the window region).
                 p.fill_round_rect(UiRect::new(0.0, 0.0, w_draw_dip, h_draw_dip), 8.0, palette.bg_toolbar);
                 p.stroke_round_rect(
                     UiRect::new(0.5, 0.5, w_draw_dip - 1.0, h_draw_dip - 1.0),
@@ -1065,7 +992,6 @@ impl State {
                 );
                 p.push_clip(UiRect::new(1.0, 1.0, w_draw_dip - 2.0, h_draw_dip - 2.0));
                 if confirm {
-                    // AbortConfirmation grid: text + Cancel + Abort, full toolbar width.
                     let inner_h = BAR_H - 2.0;
                     p.text(
                         "Abort this recording?",
@@ -1073,17 +999,13 @@ impl State {
                         crate::gfx::TextSpec::semi(13.0),
                         palette.text,
                     );
-                    for (b, r, label, _icon, enabled, bg, fg, _) in &btn_models {
-                        paint_button(p, *r, *bg, palette, *b, *enabled, *fg, default_bg_for(*b, palette), label, None, false, *b, &opts);
-                        let _ = (b, r, label);
+                    for (b, r, label, _icon, enabled, bg, fg) in &btn_models {
+                        paint_button(p, *r, *bg, palette, *b, *enabled, *fg, label, None, false);
                     }
                 } else {
-                    // Timer segment.
-                    let mut timer_x0 = 1.0;
-                    if opts.show_timer {
+                    if show_timer {
                         let seg = UiRect::new(1.0, 1.0, TIMER_WIDTH, BAR_H - 2.0);
                         fill_round_left(p, seg, 7.0, palette.bg_panel);
-                        // Status dot (8x8, radius 4) + 9px gap + timer text (14px mono).
                         let tspec = crate::gfx::TextSpec::mono(14.0);
                         let tw = p.text_width(&timer_text, tspec);
                         let total = 8.0 + 9.0 + tw;
@@ -1091,27 +1013,9 @@ impl State {
                         let cy = BAR_H / 2.0;
                         p.fill_ellipse(sx + 4.0, cy, 4.0, 4.0, accent);
                         p.text(&timer_text, UiRect::new(sx + 8.0 + 9.0, 1.0, tw + 4.0, BAR_H - 2.0), tspec, palette.text);
-                        timer_x0 = 1.0 + TIMER_WIDTH;
                     }
-                    let _ = timer_x0;
-                    for (b, r, label, icon, enabled, bg, fg, _) in &btn_models {
-                        let cutout = Some(palette.control_bg);
-                        let _ = cutout;
-                        paint_button(
-                            p,
-                            *r,
-                            *bg,
-                            palette,
-                            *b,
-                            *enabled,
-                            *fg,
-                            default_bg_for(*b, palette),
-                            label,
-                            Some(icon),
-                            opts.show_labels,
-                            *b,
-                            &opts,
-                        );
+                    for (b, r, label, icon, enabled, bg, fg) in &btn_models {
+                        paint_button(p, *r, *bg, palette, *b, *enabled, *fg, label, Some(icon), show_labels);
                     }
                 }
                 p.pop_clip();
@@ -1190,13 +1094,6 @@ impl State {
     }
 }
 
-fn default_bg_for(b: Btn, palette: Palette) -> Color {
-    match b {
-        Btn::Start => palette.control_bg,
-        _ => palette.control_bg,
-    }
-}
-
 fn fill_round_left(p: &Paint, r: UiRect, radius: f32, c: Color) {
     p.fill_round_rect(r, radius, c);
     p.fill_rect(UiRect::new(r.x + radius, r.y, (r.w - radius).max(0.0), r.h), c);
@@ -1207,24 +1104,20 @@ fn fill_round_right(p: &Paint, r: UiRect, radius: f32, c: Color) {
     p.fill_rect(UiRect::new(r.x, r.y, (r.w - radius).max(0.0), r.h), c);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_button(
     p: &Paint,
     r: UiRect,
     bg: Color,
     palette: Palette,
-    _btn: Btn,
+    btn: Btn,
     enabled: bool,
     fg: Color,
-    _default_bg: Color,
     label: &str,
     icon: Option<&'static crate::gfx::IconDef>,
     show_labels: bool,
-    b: Btn,
-    opts: &RecordOptions,
 ) {
     let radius = 7.0;
-    match b {
+    match btn {
         Btn::Start => fill_round_left(p, r, radius, bg),
         Btn::Abort | Btn::ConfirmAbort => fill_round_right(p, r, radius, bg),
         _ => p.fill_rect(r, bg),
@@ -1247,5 +1140,4 @@ fn paint_button(
         let tspec = crate::gfx::TextSpec::ui(13.0).align(crate::gfx::Align::Center);
         p.text(label, UiRect::new(r.x, r.y, r.w, r.h), tspec, fg);
     }
-    let _ = opts;
 }
